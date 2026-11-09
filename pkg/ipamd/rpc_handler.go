@@ -257,6 +257,11 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 
 			ipsAllocated += 1
 		}
+		if ipsAllocated == ipsRequired {
+			for _, ds := range s.ipamContext.dataStoreAccess.DataStores {
+				ds.ReleaseReplacedOrphan(ipamKey)
+			}
+		}
 	}
 
 	if errors != nil {
