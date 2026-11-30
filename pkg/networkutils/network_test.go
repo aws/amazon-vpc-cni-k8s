@@ -209,6 +209,23 @@ func TestLinkByMacSkipsHostVeth(t *testing.T) {
 	assert.Equal(t, eni, link)
 }
 
+func TestFindPrimaryInterfaceNameSkipsHostVeth(t *testing.T) {
+	ctrl, mockNetLink, _, _, _ := setup(t)
+	defer ctrl.Finish()
+
+	mac, _ := net.ParseMAC(testMAC1)
+	// A pod's host-side veth that happens to carry the primary ENI's address
+	// is listed before the ENI itself; the lookup must name the ENI.
+	hostVeth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eni0123456789a", HardwareAddr: mac, Index: 7}}
+	eni := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth0", HardwareAddr: mac, Index: 2}}
+	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{hostVeth, eni}, nil)
+
+	ln := &linuxNetwork{netLink: mockNetLink}
+	name, err := ln.findPrimaryInterfaceName(testMAC1)
+	assert.NoError(t, err)
+	assert.Equal(t, "eth0", name)
+}
+
 func TestSetupENINetworkMACFail(t *testing.T) {
 	ctrl, mockNetLink, _, _, _ := setup(t)
 	defer ctrl.Finish()
@@ -298,9 +315,13 @@ func TestSetupHostNetworkNodePortDisabledAndSNATDisabled(t *testing.T) {
 func mockPrimaryInterfaceLookup(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink) {
 	lo := mock_netlink.NewMockLink(ctrl)
 	mockLinkAttrs1 := &netlink.LinkAttrs{
+		Name:         "lo",
 		HardwareAddr: net.HardwareAddr{},
 	}
+	// SetupHostNetwork looks the primary ENI up to set its MTU.
 	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{lo}, nil)
+	// In IPv4 mode it looks the ENI up once more to name it in the iptables rules.
+	mockNetLink.EXPECT().LinkList().MaxTimes(1).Return([]netlink.Link{lo}, nil)
 	lo.EXPECT().Attrs().AnyTimes().Return(mockLinkAttrs1)
 }
 
