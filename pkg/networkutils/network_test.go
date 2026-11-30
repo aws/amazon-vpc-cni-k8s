@@ -299,7 +299,7 @@ func TestSetupHostNetworkNodePortDisabledAndSNATDisabled(t *testing.T) {
 			return mock_iptables, nil
 		},
 	}
-	mockPrimaryInterfaceLookup(ctrl, mockNetLink)
+	mockPrimaryInterfaceLookup(ctrl, mockNetLink, primaryLookupsIPv4)
 
 	mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
 	var mainENIRule netlink.Rule
@@ -312,16 +312,20 @@ func TestSetupHostNetworkNodePortDisabledAndSNATDisabled(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func mockPrimaryInterfaceLookup(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink) {
+// SetupHostNetwork looks the primary ENI up by MAC to set its MTU and, in IPv4
+// mode, once more to name it in the iptables rules.
+const (
+	primaryLookupsIPv4 = 2
+	primaryLookupsIPv6 = 1
+)
+
+func mockPrimaryInterfaceLookup(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink, lookups int) {
 	lo := mock_netlink.NewMockLink(ctrl)
 	mockLinkAttrs1 := &netlink.LinkAttrs{
 		Name:         "lo",
 		HardwareAddr: net.HardwareAddr{},
 	}
-	// SetupHostNetwork looks the primary ENI up to set its MTU.
-	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{lo}, nil)
-	// In IPv4 mode it looks the ENI up once more to name it in the iptables rules.
-	mockNetLink.EXPECT().LinkList().MaxTimes(1).Return([]netlink.Link{lo}, nil)
+	mockNetLink.EXPECT().LinkList().Times(lookups).Return([]netlink.Link{lo}, nil)
 	lo.EXPECT().Attrs().AnyTimes().Return(mockLinkAttrs1)
 }
 
@@ -1160,7 +1164,7 @@ func TestSetupHostNetworkWithIPv6Enabled(t *testing.T) {
 			},
 		},
 	}
-	setupNetLinkMocks(ctrl, mockNetLink)
+	setupNetLinkMocksWithLookups(ctrl, mockNetLink, primaryLookupsIPv6)
 
 	var vpcCIDRs []string
 	err := ln.SetupHostNetwork(vpcCIDRs, loopback, &testEniIP6Net, false, true)
@@ -1447,7 +1451,11 @@ func TestUpdateExternalIpRules(t *testing.T) {
 }
 
 func setupNetLinkMocks(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink) {
-	mockPrimaryInterfaceLookup(ctrl, mockNetLink)
+	setupNetLinkMocksWithLookups(ctrl, mockNetLink, primaryLookupsIPv4)
+}
+
+func setupNetLinkMocksWithLookups(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink, lookups int) {
+	mockPrimaryInterfaceLookup(ctrl, mockNetLink, lookups)
 	mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
 
 	var mainENIRule netlink.Rule
