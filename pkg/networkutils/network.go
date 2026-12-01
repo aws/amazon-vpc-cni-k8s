@@ -227,27 +227,18 @@ func New() (NetworkAPIs, error) {
 	}, nil
 }
 
-// find out the primary interface name
-func findPrimaryInterfaceName(primaryMAC string) (string, error) {
+// findPrimaryInterfaceName returns the name of the primary ENI's link.
+func (n *linuxNetwork) findPrimaryInterfaceName(primaryMAC string) (string, error) {
 	log.Debugf("Trying to find primary interface that has mac : %s", primaryMAC)
 
-	interfaces, err := net.Interfaces()
+	link, err := linkByMac(primaryMAC, n.netLink, retryLinkByMacInterval)
 	if err != nil {
-		log.Errorf("Failed to read all interfaces: %v", err)
-		return "", errors.Wrapf(err, "findPrimaryInterfaceName: failed to find interfaces")
+		log.Errorf("No primary interface found: %v", err)
+		return "", errors.Wrap(err, "findPrimaryInterfaceName: no primary interface found")
 	}
 
-	for _, intf := range interfaces {
-		log.Debugf("Discovered interface: %v, mac: %v", intf.Name, intf.HardwareAddr)
-
-		if strings.Compare(primaryMAC, intf.HardwareAddr.String()) == 0 {
-			log.Infof("Discovered primary interface: %s", intf.Name)
-			return intf.Name, nil
-		}
-	}
-
-	log.Errorf("No primary interface found")
-	return "", errors.New("no primary interface found")
+	log.Infof("Discovered primary interface: %s", link.Attrs().Name)
+	return link.Attrs().Name, nil
 }
 
 func (n *linuxNetwork) enableIPv6() (err error) {
@@ -465,7 +456,7 @@ func (n *linuxNetwork) UpdateHostSNATRules(vpcCIDRs []string, primaryMAC string,
 }
 
 func (n *linuxNetwork) updateHostIptablesRules(vpcCIDRs []string, primaryMAC string, primaryAddr *net.IP) error {
-	primaryIntf, err := findPrimaryInterfaceName(primaryMAC)
+	primaryIntf, err := n.findPrimaryInterfaceName(primaryMAC)
 	if err != nil {
 		return errors.Wrapf(err, "failed to SetupHostNetwork")
 	}
@@ -915,6 +906,12 @@ func linkByMac(mac string, netLink netlinkwrapper.NetLink, retryInterval time.Du
 		}
 
 		for _, link := range links {
+			// The CNI plugin gives each pod's host-side veth a random address
+			// without checking it against the node's links, so one may equal an
+			// ENI's address. An ENI is never a veth.
+			if _, isVeth := link.(*netlink.Veth); isVeth {
+				continue
+			}
 			if mac == link.Attrs().HardwareAddr.String() {
 				log.Debugf("Found the Link that uses mac address %s and its index is %d (attempt %d/%d)",
 					mac, link.Attrs().Index, attempt, maxAttemptsLinkByMac)
