@@ -193,6 +193,39 @@ func TestSetupENIV6Network(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestLinkByMacSkipsHostVeth(t *testing.T) {
+	ctrl, mockNetLink, _, _, _ := setup(t)
+	defer ctrl.Finish()
+
+	mac, _ := net.ParseMAC(testMAC2)
+	// A pod's host-side veth that happens to carry the ENI's address is listed
+	// before the ENI itself; the lookup must return the ENI.
+	hostVeth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eni0123456789a", HardwareAddr: mac, Index: 7}}
+	eni := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth1", HardwareAddr: mac, Index: 3}}
+	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{hostVeth, eni}, nil)
+
+	link, err := linkByMac(testMAC2, mockNetLink, 0*time.Second)
+	assert.NoError(t, err)
+	assert.Equal(t, eni, link)
+}
+
+func TestFindPrimaryInterfaceNameSkipsHostVeth(t *testing.T) {
+	ctrl, mockNetLink, _, _, _ := setup(t)
+	defer ctrl.Finish()
+
+	mac, _ := net.ParseMAC(testMAC1)
+	// A pod's host-side veth that happens to carry the primary ENI's address
+	// is listed before the ENI itself; the lookup must name the ENI.
+	hostVeth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "eni0123456789a", HardwareAddr: mac, Index: 7}}
+	eni := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth0", HardwareAddr: mac, Index: 2}}
+	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{hostVeth, eni}, nil)
+
+	ln := &linuxNetwork{netLink: mockNetLink}
+	name, err := ln.findPrimaryInterfaceName(testMAC1)
+	assert.NoError(t, err)
+	assert.Equal(t, "eth0", name)
+}
+
 func TestSetupENINetworkMACFail(t *testing.T) {
 	ctrl, mockNetLink, _, _, _ := setup(t)
 	defer ctrl.Finish()
@@ -266,7 +299,7 @@ func TestSetupHostNetworkNodePortDisabledAndSNATDisabled(t *testing.T) {
 			return mock_iptables, nil
 		},
 	}
-	mockPrimaryInterfaceLookup(ctrl, mockNetLink)
+	mockPrimaryInterfaceLookup(ctrl, mockNetLink, primaryLookupsIPv4)
 
 	mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
 	var mainENIRule netlink.Rule
@@ -279,12 +312,20 @@ func TestSetupHostNetworkNodePortDisabledAndSNATDisabled(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func mockPrimaryInterfaceLookup(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink) {
+// SetupHostNetwork looks the primary ENI up by MAC to set its MTU and, in IPv4
+// mode, once more to name it in the iptables rules.
+const (
+	primaryLookupsIPv4 = 2
+	primaryLookupsIPv6 = 1
+)
+
+func mockPrimaryInterfaceLookup(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink, lookups int) {
 	lo := mock_netlink.NewMockLink(ctrl)
 	mockLinkAttrs1 := &netlink.LinkAttrs{
+		Name:         "lo",
 		HardwareAddr: net.HardwareAddr{},
 	}
-	mockNetLink.EXPECT().LinkList().Return([]netlink.Link{lo}, nil)
+	mockNetLink.EXPECT().LinkList().Times(lookups).Return([]netlink.Link{lo}, nil)
 	lo.EXPECT().Attrs().AnyTimes().Return(mockLinkAttrs1)
 }
 
@@ -1123,7 +1164,7 @@ func TestSetupHostNetworkWithIPv6Enabled(t *testing.T) {
 			},
 		},
 	}
-	setupNetLinkMocks(ctrl, mockNetLink)
+	setupNetLinkMocksWithLookups(ctrl, mockNetLink, primaryLookupsIPv6)
 
 	var vpcCIDRs []string
 	err := ln.SetupHostNetwork(vpcCIDRs, loopback, &testEniIP6Net, false, true)
@@ -1410,7 +1451,11 @@ func TestUpdateExternalIpRules(t *testing.T) {
 }
 
 func setupNetLinkMocks(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink) {
-	mockPrimaryInterfaceLookup(ctrl, mockNetLink)
+	setupNetLinkMocksWithLookups(ctrl, mockNetLink, primaryLookupsIPv4)
+}
+
+func setupNetLinkMocksWithLookups(ctrl *gomock.Controller, mockNetLink *mock_netlinkwrapper.MockNetLink, lookups int) {
+	mockPrimaryInterfaceLookup(ctrl, mockNetLink, lookups)
 	mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
 
 	var mainENIRule netlink.Rule
