@@ -215,6 +215,13 @@ func isValidJSON(inFile string) error {
 	var result map[string]interface{}
 	return json.Unmarshal([]byte(inFile), &result)
 }
+
+// jsonEscape returns s escaped for use inside a JSON string.
+func jsonEscape(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b[1 : len(b)-1])
+}
+
 func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) (string, error)) error {
 	byteValue, err := os.ReadFile(jsonFile)
 	if err != nil {
@@ -274,19 +281,19 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 	randomizeSNAT := utils.GetEnv(envRandomizeSNAT, defaultRandomizeSNAT)
 
 	netconf := string(byteValue)
-	netconf = strings.Replace(netconf, "__VETHPREFIX__", vethPrefix, -1)
-	netconf = strings.Replace(netconf, "__MTU__", podMTU, -1)
-	netconf = strings.Replace(netconf, "__PODSGENFORCINGMODE__", podSGEnforcingMode, -1)
-	netconf = strings.Replace(netconf, "__NETWORKPOLICYMODE__", networkPolicyMode, -1)
-	netconf = strings.Replace(netconf, "__PLUGINLOGFILE__", pluginLogFile, -1)
-	netconf = strings.Replace(netconf, "__PLUGINLOGLEVEL__", pluginLogLevel, -1)
-	netconf = strings.Replace(netconf, "__EGRESSPLUGINLOGFILE__", egressPluginLogFile, -1)
-	netconf = strings.Replace(netconf, "__EGRESSPLUGINENABLED__", strconv.FormatBool(egressEnabled), -1)
-	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMSUBNET__", egressIPAMSubnet, -1)
-	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMDST__", egressIPAMDst, -1)
-	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMDATADIR__", egressIPAMDataDir, -1)
-	netconf = strings.Replace(netconf, "__RANDOMIZESNAT__", randomizeSNAT, -1)
-	netconf = strings.Replace(netconf, "__NODEIP__", nodeIP, -1)
+	netconf = strings.Replace(netconf, "__VETHPREFIX__", jsonEscape(vethPrefix), -1)
+	netconf = strings.Replace(netconf, "__MTU__", jsonEscape(podMTU), -1)
+	netconf = strings.Replace(netconf, "__PODSGENFORCINGMODE__", jsonEscape(podSGEnforcingMode), -1)
+	netconf = strings.Replace(netconf, "__NETWORKPOLICYMODE__", jsonEscape(networkPolicyMode), -1)
+	netconf = strings.Replace(netconf, "__PLUGINLOGFILE__", jsonEscape(pluginLogFile), -1)
+	netconf = strings.Replace(netconf, "__PLUGINLOGLEVEL__", jsonEscape(pluginLogLevel), -1)
+	netconf = strings.Replace(netconf, "__EGRESSPLUGINLOGFILE__", jsonEscape(egressPluginLogFile), -1)
+	netconf = strings.Replace(netconf, "__EGRESSPLUGINENABLED__", jsonEscape(strconv.FormatBool(egressEnabled)), -1)
+	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMSUBNET__", jsonEscape(egressIPAMSubnet), -1)
+	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMDST__", jsonEscape(egressIPAMDst), -1)
+	netconf = strings.Replace(netconf, "__EGRESSPLUGINIPAMDATADIR__", jsonEscape(egressIPAMDataDir), -1)
+	netconf = strings.Replace(netconf, "__RANDOMIZESNAT__", jsonEscape(randomizeSNAT), -1)
+	netconf = strings.Replace(netconf, "__NODEIP__", jsonEscape(nodeIP), -1)
 
 	byteValue = []byte(netconf)
 

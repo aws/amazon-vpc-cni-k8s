@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -167,4 +168,36 @@ func TestMTUValidation(t *testing.T) {
 	_ = os.Setenv(envPodMTU, "1200")
 	assert.False(t, validateMTU(envEniMTU))
 	assert.False(t, validateMTU(envPodMTU))
+}
+
+// Env values with quotes or backslashes must be written as one JSON string.
+func TestGenerateJSONEscapesEnvValues(t *testing.T) {
+	value := `/var/log/a\"b\\c.log`
+	for _, tc := range []struct {
+		name, ipv6, env, field string
+		plugin                 int
+	}{
+		{"plugin log level", "false", envPluginLogLevel, "pluginLogLevel", 1},
+		{"plugin log file", "false", envPluginLogFile, "pluginLogFile", 0},
+		{"egress v6 log file", "false", envEgressV6PluginLogFile, "pluginLogFile", 1},
+		{"egress v4 log file", "true", envEgressV4PluginLogFile, "pluginLogFile", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envEnBandwidthPlugin, "false")
+			t.Setenv(envDisablePodV6, "false")
+			t.Setenv(envEnIPv6, tc.ipv6)
+			t.Setenv(tc.env, value)
+			out := t.TempDir() + "/10-aws.conflist"
+			require.NoError(t, generateJSON(awsConflist, out, getPrimaryIPMock))
+
+			raw, err := os.ReadFile(out)
+			require.NoError(t, err)
+			var conf struct {
+				Plugins []map[string]interface{} `json:"plugins"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &conf))
+			require.Len(t, conf.Plugins, 3)
+			assert.Equal(t, value, conf.Plugins[tc.plugin][tc.field])
+		})
+	}
 }
