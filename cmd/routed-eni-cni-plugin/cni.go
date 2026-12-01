@@ -54,6 +54,7 @@ const (
 	multiNICPodAnnotation   = "k8s.amazonaws.com/nicConfig"
 	multiNICAttachment      = "multi-nic-attachment"
 	containerVethNamePrefix = "mNicIf"
+	podUIDMismatchErr       = "pod UID mismatch"
 )
 
 var version string
@@ -435,7 +436,7 @@ func del(args *skel.CmdArgs, cniTypes typeswrapper.CNITYPES, grpcClient grpcwrap
 		if teardownPodNetworkWithPrevResult(driverClient, conf, k8sArgs, args.IfName, log) {
 			log.Infof("Handled pod teardown using prevResult: ContainerID(%s) Netns(%s) IfName(%s) PodNamespace(%s) PodName(%s)",
 				args.ContainerID, args.Netns, args.IfName, string(k8sArgs.K8S_POD_NAMESPACE), string(k8sArgs.K8S_POD_NAME))
-			if conf.NetworkPolicyMode != "" {
+			if conf.NetworkPolicyMode != "" && !isNetnsEmpty(args.Netns) {
 				if err := deletePodNp(grpcClient, rpcClient, k8sArgs, log); err != nil {
 					log.Errorf("Failed to connect to network policy agent: %v. Network Policy agent might not be running", err)
 				}
@@ -477,7 +478,8 @@ func del(args *skel.CmdArgs, cniTypes typeswrapper.CNITYPES, grpcClient grpcwrap
 		if teardownPodNetworkWithPrevResult(driverClient, conf, k8sArgs, args.IfName, log) {
 			log.Infof("Handled pod teardown using prevResult: ContainerID(%s) Netns(%s) IfName(%s) PodNamespace(%s) PodName(%s)",
 				args.ContainerID, args.Netns, args.IfName, string(k8sArgs.K8S_POD_NAMESPACE), string(k8sArgs.K8S_POD_NAME))
-			if conf.NetworkPolicyMode != "" {
+			// A UID mismatch means a same-named replacement pod owns the policy state.
+			if conf.NetworkPolicyMode != "" && !isNetnsEmpty(args.Netns) && !strings.Contains(err.Error(), podUIDMismatchErr) {
 				if err := deletePodNp(grpcClient, rpcClient, k8sArgs, log); err != nil {
 					log.Errorf("Failed to connect to network policy agent: %v. Network Policy agent might not be running", err)
 				}

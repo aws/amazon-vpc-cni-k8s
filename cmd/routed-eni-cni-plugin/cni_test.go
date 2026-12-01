@@ -33,6 +33,8 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/aws/amazon-vpc-cni-k8s/cmd/routed-eni-cni-plugin/driver"
 	mock_driver "github.com/aws/amazon-vpc-cni-k8s/cmd/routed-eni-cni-plugin/driver/mocks"
@@ -835,6 +837,57 @@ func TestCmdDelWhenIPAMIsDownNetworkPolicyModeUnset(t *testing.T) {
 
 	expectPodArgs(mocksTypes, podName, podNamespace)
 	mocksGRPC.EXPECT().Dial(gomock.Any(), gomock.Any()).Return(nil, errors.New("IPAM is down"))
+	mocksNetwork.EXPECT().TeardownPodNetwork(gomock.Any(), gomock.Any()).Return(nil)
+
+	err := del(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork)
+	assert.Nil(t, err)
+}
+
+func TestCmdDelWhenIPAMIsDownEmptyNetns(t *testing.T) {
+	ctrl, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork := setup(t)
+	defer ctrl.Finish()
+	stdinData := prevResultStdin("0", "standard")
+	cmdArgs := &skel.CmdArgs{ContainerID: containerID, Netns: "", IfName: ifName, StdinData: stdinData}
+
+	expectPodArgs(mocksTypes, podName, podNamespace)
+	mocksGRPC.EXPECT().Dial(gomock.Any(), gomock.Any()).Return(nil, errors.New("IPAM is down"))
+	mocksNetwork.EXPECT().TeardownPodNetwork(gomock.Any(), gomock.Any()).Return(nil)
+
+	err := del(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork)
+	assert.Nil(t, err)
+}
+
+func TestCmdDelErrDelNetworkWithPrevResultEmptyNetns(t *testing.T) {
+	ctrl, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork := setup(t)
+	defer ctrl.Finish()
+	stdinData := prevResultStdin("0", "standard")
+	cmdArgs := &skel.CmdArgs{ContainerID: containerID, Netns: "", IfName: ifName, StdinData: stdinData}
+
+	expectPodArgs(mocksTypes, podName, podNamespace)
+	conn, _ := grpc.Dial("unix://"+ipamdSocketPath, grpc.WithInsecure())
+	mocksGRPC.EXPECT().Dial(gomock.Any(), gomock.Any()).Return(conn, nil)
+	mockC := mock_rpc.NewMockCNIBackendClient(ctrl)
+	mocksRPC.EXPECT().NewCNIBackendClient(conn).Return(mockC)
+	mockC.EXPECT().DelNetwork(gomock.Any(), gomock.Any()).Return(nil, errors.New("error on DelNetwork"))
+	mocksNetwork.EXPECT().TeardownPodNetwork(gomock.Any(), gomock.Any()).Return(nil)
+
+	err := del(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork)
+	assert.Nil(t, err)
+}
+
+func TestCmdDelErrDelNetworkPodUIDMismatch(t *testing.T) {
+	ctrl, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork := setup(t)
+	defer ctrl.Finish()
+	stdinData := prevResultStdin("0", "standard")
+	cmdArgs := &skel.CmdArgs{ContainerID: containerID, Netns: netNS, IfName: ifName, StdinData: stdinData}
+
+	expectPodArgs(mocksTypes, podName, podNamespace)
+	conn, _ := grpc.Dial("unix://"+ipamdSocketPath, grpc.WithInsecure())
+	mocksGRPC.EXPECT().Dial(gomock.Any(), gomock.Any()).Return(conn, nil)
+	mockC := mock_rpc.NewMockCNIBackendClient(ctrl)
+	mocksRPC.EXPECT().NewCNIBackendClient(conn).Return(mockC)
+	mockC.EXPECT().DelNetwork(gomock.Any(), gomock.Any()).
+		Return(nil, status.Error(codes.Unknown, "pod UID mismatch: got old-uid, expected new-uid"))
 	mocksNetwork.EXPECT().TeardownPodNetwork(gomock.Any(), gomock.Any()).Return(nil)
 
 	err := del(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork)

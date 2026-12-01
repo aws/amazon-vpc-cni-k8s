@@ -748,6 +748,8 @@ In standard mode, return traffic is always allowed for any packets that were ini
 If you remove the Network Policy Agent container from the aws-node DaemonSet, you must also ensure that NETWORK_POLICY_ENFORCING_MODE environment variable is not set.
 Setting this value while the NP agent is absent can lead to failures during pod creation.
 
+A custom conflist, such as one set with the Helm chart's `cniConfig.fileContents`, must include `"networkPolicyMode": "__NETWORKPOLICYMODE__"` in the `aws-cni` plugin entry. Without it, the plugin does not clean up network policy state when it deletes a pod through its fallback paths, such as for pods using security groups.
+
 #### `ENABLE_IMDS_ONLY_MODE` (v1.19.6+)
 
 Type: Boolean as a String
