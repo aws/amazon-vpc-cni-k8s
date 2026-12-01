@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -62,6 +63,11 @@ const (
 	maxENIEC2APIRetries  = 12
 	maxENIBackoffDelay   = time.Minute
 	eniDescriptionPrefix = "aws-K8S-"
+
+	// unadoptedENITimeout bounds how long AllocENI waits for ipamd to add an ENI it created that is
+	// attached but not yet in the datastore. ipamd's reconcile normally adds such an ENI within about a
+	// minute; past this timeout AllocENI stops waiting so a stuck ENI cannot block ENI allocation for good.
+	unadoptedENITimeout = 5 * time.Minute
 
 	// AllocENI need to choose a first free device number between 0 and maxENI
 	// 100 is a hard limit because we use vlanID + 100 for pod networking table names
@@ -120,8 +126,10 @@ var log = logger.Get()
 
 // APIs defines interfaces calls for adding/getting/deleting ENIs/secondary IPs. The APIs are not thread-safe.
 type APIs interface {
-	// AllocENI creates an ENI and attaches it to the instance
-	AllocENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int) (eni string, err error)
+	// AllocENI creates an ENI and attaches it to the instance. adoptedENIs lists the ENIs ipamd already
+	// has in its datastore for the network card; ENIs this node created that are not in it yet are
+	// still pending, and AllocENI does not create another ENI while one is pending.
+	AllocENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int, adoptedENIs []string) (eni string, err error)
 
 	// FreeENI detaches ENI interface and deletes it
 	FreeENI(ctx context.Context, eniName string) error
@@ -281,6 +289,12 @@ type EC2InstanceMetadataCache struct {
 
 	awsCfg        aws.Config
 	sagemakerMeta sagemakerMetadata
+
+	// unadoptedENIsLock guards unadoptedENIs.
+	unadoptedENIsLock sync.Mutex
+	// unadoptedENIs records, per network card, when AllocENI first saw an ENI this node created
+	// attached but not yet in ipamd's datastore. Used to apply unadoptedENITimeout.
+	unadoptedENIs map[int]map[string]time.Time
 }
 
 // sagemakerMetadata holds SageMaker HyperPod state. On HyperPod nodes the ENI attach is
@@ -1004,8 +1018,21 @@ func (cache *EC2InstanceMetadataCache) getENIMetadata(eniMAC string) (ENIMetadat
 	}, nil
 }
 
-// awsGetFreeDeviceNumber calls EC2 API DescribeInstances to get the next free device index
-func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Context, networkCard int) (int, error) {
+// maxENIsForNetworkCard returns how many ENIs the instance type allows on the network card,
+// falling back to maxENIs when the instance type or card is unknown.
+func (cache *EC2InstanceMetadataCache) maxENIsForNetworkCard(networkCard int) int {
+	for _, card := range cache.GetNetworkCards() {
+		if int(card.NetworkCardIndex) == networkCard && card.MaximumNetworkInterfaces > 0 && card.MaximumNetworkInterfaces < maxENIs {
+			return int(card.MaximumNetworkInterfaces)
+		}
+	}
+	return maxENIs
+}
+
+// awsGetFreeDeviceNumber calls EC2 API DescribeInstances to get the next free device index.
+// It returns an error, without picking an index, while an ENI this node created is still pending
+// (see checkPendingENI), or if no device index within the card's ENI limit is free.
+func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Context, networkCard int, adoptedENIs []string) (int, error) {
 	input := &ec2.DescribeInstancesInput{
 		InstanceIds: []string{cache.instanceID},
 	}
@@ -1029,6 +1056,8 @@ func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Contex
 
 	inst := result.Reservations[0].Instances[0]
 	var device [maxENIs]bool
+	var pendingErr error
+	unadoptedNow := make(map[string]bool)
 	for _, eni := range inst.NetworkInterfaces {
 		if eni.Attachment != nil && aws.ToInt32(eni.Attachment.NetworkCardIndex) == int32(networkCard) {
 			if aws.ToInt32(eni.Attachment.DeviceIndex) > maxENIs {
@@ -1039,10 +1068,17 @@ func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Contex
 				log.Debugf("Discovered device number is used for network card %d: %d", networkCard, aws.ToInt32(eni.Attachment.DeviceIndex))
 				device[aws.ToInt32(eni.Attachment.DeviceIndex)] = true
 			}
+			if err := cache.checkPendingENI(eni, networkCard, adoptedENIs, unadoptedNow); err != nil && pendingErr == nil {
+				pendingErr = err
+			}
 		}
 	}
+	cache.pruneUnadoptedENIs(networkCard, unadoptedNow)
+	if pendingErr != nil {
+		return 0, pendingErr
+	}
 
-	for freeDeviceIndex := range maxENIs {
+	for freeDeviceIndex := range cache.maxENIsForNetworkCard(networkCard) {
 		if !device[freeDeviceIndex] {
 			log.Debugf("Found a free device number for network card %d : %d", networkCard, freeDeviceIndex)
 			return freeDeviceIndex, nil
@@ -1051,15 +1087,85 @@ func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Contex
 	return 0, errors.New(fmt.Sprintf("awsGetFreeDeviceNumber: no available device number for network card %d", networkCard))
 }
 
+// checkPendingENI returns an error if eni is an ENI this node created that ipamd is still waiting on:
+// either still attaching (for example because the instance's shared EBS/ENI attachment limit is full),
+// or attached but not yet added to ipamd's datastore. ENIs created by other tools and unmanaged ENIs
+// are ignored. Attached-but-unadopted ENIs are recorded in unadoptedNow.
+func (cache *EC2InstanceMetadataCache) checkPendingENI(eni ec2types.InstanceNetworkInterface, networkCard int, adoptedENIs []string, unadoptedNow map[string]bool) error {
+	eniID := aws.ToString(eni.NetworkInterfaceId)
+	if aws.ToString(eni.Description) != eniDescriptionPrefix+cache.instanceID || cache.IsUnmanagedENI(eniID) {
+		return nil
+	}
+	switch eni.Attachment.Status {
+	case ec2types.AttachmentStatusAttaching:
+		return errors.Errorf("awsGetFreeDeviceNumber: ENI %s on network card %d is still attaching, not attaching another ENI",
+			eniID, networkCard)
+	case ec2types.AttachmentStatusAttached:
+		if slices.Contains(adoptedENIs, eniID) {
+			return nil
+		}
+		unadoptedNow[eniID] = true
+		if cache.withinUnadoptedENITimeout(networkCard, eniID) {
+			return errors.Errorf("awsGetFreeDeviceNumber: ENI %s on network card %d is attached but not yet added to the datastore, not attaching another ENI",
+				eniID, networkCard)
+		}
+		log.Warnf("ENI %s on network card %d has been attached but not added to the datastore for over %v, no longer waiting for it",
+			eniID, networkCard, unadoptedENITimeout)
+	}
+	return nil
+}
+
+// withinUnadoptedENITimeout records when eniID was first seen attached but not in the datastore,
+// and returns whether that was less than unadoptedENITimeout ago.
+func (cache *EC2InstanceMetadataCache) withinUnadoptedENITimeout(networkCard int, eniID string) bool {
+	cache.unadoptedENIsLock.Lock()
+	defer cache.unadoptedENIsLock.Unlock()
+	if cache.unadoptedENIs == nil {
+		cache.unadoptedENIs = make(map[int]map[string]time.Time)
+	}
+	if cache.unadoptedENIs[networkCard] == nil {
+		cache.unadoptedENIs[networkCard] = make(map[string]time.Time)
+	}
+	firstSeen, ok := cache.unadoptedENIs[networkCard][eniID]
+	if !ok {
+		cache.unadoptedENIs[networkCard][eniID] = time.Now()
+		return true
+	}
+	return time.Since(firstSeen) < unadoptedENITimeout
+}
+
+// pruneUnadoptedENIs forgets ENIs on the network card that are no longer attached-but-unadopted.
+func (cache *EC2InstanceMetadataCache) pruneUnadoptedENIs(networkCard int, unadoptedNow map[string]bool) {
+	cache.unadoptedENIsLock.Lock()
+	defer cache.unadoptedENIsLock.Unlock()
+	for eniID := range cache.unadoptedENIs[networkCard] {
+		if !unadoptedNow[eniID] {
+			delete(cache.unadoptedENIs[networkCard], eniID)
+		}
+	}
+}
+
 // AllocENI creates an ENI and attaches it to the instance
 // returns: newly created ENI ID
-func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int) (string, error) {
+func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int, adoptedENIs []string) (string, error) {
+	// Pick the device index before creating the ENI, so that when no ENI can be attached
+	// (no free index, or an ENI this node created is still pending) no ENI is created and deleted.
+	// HyperPod nodes attach through SageMaker, which picks the device index itself.
+	freeDevice := 0
+	if !cache.sagemakerMeta.isHyperPod {
+		var err error
+		freeDevice, err = cache.awsGetFreeDeviceNumber(ctx, networkCard, adoptedENIs)
+		if err != nil {
+			return "", errors.Wrap(err, "AllocENI: failed to get a free device number")
+		}
+	}
+
 	eniID, err := cache.createENI(ctx, sg, eniCfgSubnet, numIPs)
 	if err != nil {
 		return "", errors.Wrap(err, "AllocENI: failed to create ENI")
 	}
 
-	attachmentID, err := cache.attachENI(ctx, eniID, networkCard)
+	attachmentID, err := cache.attachENI(ctx, eniID, networkCard, freeDevice)
 	if err != nil {
 		derr := cache.deleteENI(ctx, eniID, maxENIBackoffDelay)
 		if derr != nil {
@@ -1097,21 +1203,16 @@ func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*strin
 	return eniID, nil
 }
 
-// attachENI calls EC2 API to attach the ENI and returns the attachment id
-func (cache *EC2InstanceMetadataCache) attachENI(ctx context.Context, eniID string, networkCard int) (string, error) {
+// attachENI calls EC2 API to attach the ENI at deviceIndex and returns the attachment id.
+// deviceIndex is ignored on HyperPod nodes.
+func (cache *EC2InstanceMetadataCache) attachENI(ctx context.Context, eniID string, networkCard int, deviceIndex int) (string, error) {
 	// HyperPod nodes delegate the attach to the SageMaker control plane.
 	if cache.sagemakerMeta.isHyperPod {
 		return cache.attachENIHyperPod(ctx, eniID, networkCard)
 	}
 
-	// attach to instance
-	freeDevice, err := cache.awsGetFreeDeviceNumber(ctx, networkCard)
-	if err != nil {
-		return "", errors.Wrap(err, "attachENI: failed to get a free device number")
-	}
-
 	attachInput := &ec2.AttachNetworkInterfaceInput{
-		DeviceIndex:        aws.Int32(int32(freeDevice)),
+		DeviceIndex:        aws.Int32(int32(deviceIndex)),
 		InstanceId:         aws.String(cache.instanceID),
 		NetworkInterfaceId: aws.String(eniID),
 		NetworkCardIndex:   aws.Int32(int32(networkCard)),
