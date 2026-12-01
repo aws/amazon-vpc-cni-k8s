@@ -58,7 +58,7 @@ func getNodePrimaryIF() (string, error) {
 	primaryIF = findLinkNameByMAC(links, primaryMAC)
 
 	if primaryIF == "" {
-		return primaryIF, errors.Wrap(err, "Failed to retrieve primary IF")
+		return primaryIF, errors.Errorf("no link found with primary MAC %s", primaryMAC)
 	}
 	return primaryIF, nil
 }
