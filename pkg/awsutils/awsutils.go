@@ -99,8 +99,6 @@ const (
 )
 
 var (
-	awsAPIError        smithy.APIError
-	awsGenericAPIError *smithy.GenericAPIError
 
 	// ErrENINotFound is an error when ENI is not found.
 	ErrENINotFound = errors.New("ENI is not found")
@@ -128,6 +126,9 @@ type APIs interface {
 
 	// TagENI Tags ENI with current tags to contain expected tags.
 	TagENI(ctx context.Context, eniID string, currentTags map[string]string) error
+
+	// SetDeleteOnTermination sets DeleteOnTermination on the ENI attachment
+	SetDeleteOnTermination(ctx context.Context, eniID string, attachmentID string) error
 
 	// GetAttachedENIs retrieves eni information from instance metadata service
 	GetAttachedENIs() (eniList []ENIMetadata, err error)
@@ -360,6 +361,8 @@ type DescribeAllENIsResult struct {
 	EFAENIs                 map[string]bool
 	EFAOnlyENIByNetworkCard []string
 	ENIsByNetworkCard       [][]string
+	// ENIsWithoutDeleteOnTermination maps ipamd-created ENI IDs missing DeleteOnTermination to attachment IDs
+	ENIsWithoutDeleteOnTermination map[string]string
 }
 
 // msSince returns milliseconds since start.
@@ -413,6 +416,7 @@ func awsReqStatus(err error) string {
 	if err == nil {
 		return "200"
 	}
+	var awsGenericAPIError *smithy.GenericAPIError
 	if errors.As(err, &awsGenericAPIError) {
 		return fmt.Sprint(awsGenericAPIError.ErrorCode())
 	}
@@ -694,6 +698,7 @@ func (cache *EC2InstanceMetadataCache) applySecurityGroupsToENIs(ctx context.Con
 		prometheusmetrics.AwsAPILatency.WithLabelValues("ModifyNetworkInterfaceAttribute", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 
 		if err != nil {
+			var awsAPIError smithy.APIError
 			if errors.As(err, &awsAPIError) {
 				if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
 					awsAPIErrInc("IMDSMetaDataOutOfSync", err)
@@ -1069,7 +1074,21 @@ func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*strin
 		return "", errors.Wrap(err, fmt.Sprintf("AllocENI: error attaching ENI for network card %d", networkCard))
 	}
 
-	// Also change the ENI's attribute so that the ENI will be deleted when the instance is deleted.
+	err = cache.SetDeleteOnTermination(ctx, eniID, attachmentID)
+	if err != nil {
+		if freeErr := cache.FreeENI(ctx, eniID); freeErr != nil {
+			awsUtilsErrInc("ENICleanupUponModifyNetworkErr", freeErr)
+			log.Warnf("AllocENI: failed to clean up ENI %s after modify failure: %v", eniID, freeErr)
+		}
+		return "", errors.Wrap(err, "AllocENI: unable to change the ENI's attribute")
+	}
+
+	log.Infof("Successfully created and attached a new ENI %s to instance on network card %d", eniID, networkCard)
+	return eniID, nil
+}
+
+// SetDeleteOnTermination sets DeleteOnTermination on the ENI attachment
+func (cache *EC2InstanceMetadataCache) SetDeleteOnTermination(ctx context.Context, eniID string, attachmentID string) error {
 	attributeInput := &ec2.ModifyNetworkInterfaceAttributeInput{
 		Attachment: &ec2types.NetworkInterfaceAttachmentChanges{
 			AttachmentId:        aws.String(attachmentID),
@@ -1079,22 +1098,15 @@ func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*strin
 	}
 
 	start := time.Now()
-	_, err = cache.ec2SVC.ModifyNetworkInterfaceAttribute(ctx, attributeInput)
+	_, err := cache.ec2SVC.ModifyNetworkInterfaceAttribute(ctx, attributeInput)
 	prometheusmetrics.Ec2ApiReq.WithLabelValues("ModifyNetworkInterfaceAttribute").Inc()
 	prometheusmetrics.AwsAPILatency.WithLabelValues("ModifyNetworkInterfaceAttribute", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 	if err != nil {
 		checkAPIErrorAndBroadcastEvent(err, "ec2:ModifyNetworkInterfaceAttribute")
 		awsAPIErrInc("ModifyNetworkInterfaceAttribute", err)
 		prometheusmetrics.Ec2ApiErr.WithLabelValues("ModifyNetworkInterfaceAttribute").Inc()
-		err := cache.FreeENI(ctx, eniID)
-		if err != nil {
-			awsUtilsErrInc("ENICleanupUponModifyNetworkErr", err)
-		}
-		return "", errors.Wrap(err, "AllocENI: unable to change the ENI's attribute")
 	}
-
-	log.Infof("Successfully created and attached a new ENI %s to instance on network card %d", eniID, networkCard)
-	return eniID, nil
+	return err
 }
 
 // attachENI calls EC2 API to attach the ENI and returns the attachment id
@@ -1523,12 +1535,14 @@ func (cache *EC2InstanceMetadataCache) TagENI(ctx context.Context, eniID string,
 }
 
 func awsAPIErrInc(api string, err error) {
+	var awsAPIError smithy.APIError
 	if errors.As(err, &awsAPIError) {
 		prometheusmetrics.AwsAPIErr.With(prometheus.Labels{"api": api, "error": awsAPIError.ErrorCode()}).Inc()
 	}
 }
 
 func awsUtilsErrInc(fn string, err error) {
+	var awsAPIError smithy.APIError
 	if errors.As(err, &awsAPIError) {
 		prometheusmetrics.AwsUtilsErr.With(prometheus.Labels{"fn": fn, "error": err.Error()}).Inc()
 	}
@@ -1603,6 +1617,7 @@ func (cache *EC2InstanceMetadataCache) getENIAttachmentID(ctx context.Context, e
 	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
 	prometheusmetrics.AwsAPILatency.WithLabelValues("DescribeNetworkInterfaces", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 	if err != nil {
+		var awsAPIError smithy.APIError
 		if errors.As(err, &awsAPIError) {
 			if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
 				return nil, ErrENINotFound
@@ -1641,6 +1656,7 @@ func (cache *EC2InstanceMetadataCache) deleteENI(ctx context.Context, eniName st
 		prometheusmetrics.Ec2ApiReq.WithLabelValues("DeleteNetworkInterface").Inc()
 		prometheusmetrics.AwsAPILatency.WithLabelValues("DeleteNetworkInterface", fmt.Sprint(ec2Err != nil), awsReqStatus(ec2Err)).Observe(msSince(start))
 		if ec2Err != nil {
+			var awsAPIError smithy.APIError
 			if errors.As(ec2Err, &awsAPIError) {
 				// If already deleted, we are good
 				if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
@@ -1671,6 +1687,7 @@ func (cache *EC2InstanceMetadataCache) GetIPv4sFromEC2(ctx context.Context, eniI
 	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
 	prometheusmetrics.AwsAPILatency.WithLabelValues("DescribeNetworkInterfaces", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 	if err != nil {
+		var awsAPIError smithy.APIError
 		if errors.As(err, &awsAPIError) {
 			if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
 				return nil, ErrENINotFound
@@ -1702,6 +1719,7 @@ func (cache *EC2InstanceMetadataCache) GetIPv4PrefixesFromEC2(ctx context.Contex
 	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
 	prometheusmetrics.AwsAPILatency.WithLabelValues("DescribeNetworkInterfaces", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 	if err != nil {
+		var awsAPIError smithy.APIError
 		if errors.As(err, &awsAPIError) {
 			if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
 				return nil, ErrENINotFound
@@ -1733,6 +1751,7 @@ func (cache *EC2InstanceMetadataCache) GetIPv6PrefixesFromEC2(ctx context.Contex
 	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
 	prometheusmetrics.AwsAPILatency.WithLabelValues("DescribeNetworkInterfaces", fmt.Sprint(err != nil), awsReqStatus(err)).Observe(msSince(start))
 	if err != nil {
+		var awsAPIError smithy.APIError
 		if errors.As(err, &awsAPIError) {
 			if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
 				return nil, ErrENINotFound
@@ -1810,6 +1829,7 @@ func (cache *EC2InstanceMetadataCache) DescribeAllENIs(ctx context.Context) (Des
 		prometheusmetrics.Ec2ApiErr.WithLabelValues("DescribeNetworkInterfaces").Inc()
 		checkAPIErrorAndBroadcastEvent(err, "ec2:DescribeNetworkInterfaces")
 		log.Errorf("Failed to call ec2:DescribeNetworkInterfaces for %v: %v", input.NetworkInterfaceIds, err)
+		var awsAPIError smithy.APIError
 		if errors.As(err, &awsAPIError) {
 			log.Debugf("Failed ec2:DescribeNetworkInterfaces awsAPIError ErrorCode :%v ErrorMessage: %v", awsAPIError.ErrorCode(), awsAPIError.ErrorMessage())
 			if awsAPIError.ErrorCode() == "InvalidNetworkInterfaceID.NotFound" {
@@ -1841,6 +1861,7 @@ func (cache *EC2InstanceMetadataCache) DescribeAllENIs(ctx context.Context) (Des
 	var trunkENI string
 	efaENIs := make(map[string]bool, 0)
 	tagMap := make(map[string]TagMap, len(ec2Response.NetworkInterfaces))
+	enisWithoutDeleteOnTermination := make(map[string]string)
 
 	for _, ec2res := range ec2Response.NetworkInterfaces {
 		eniID := aws.ToString(ec2res.NetworkInterfaceId)
@@ -1867,6 +1888,8 @@ func (cache *EC2InstanceMetadataCache) DescribeAllENIs(ctx context.Context) (Des
 				}
 				// Set Connection Tracking settings from Primary ENI
 				cache.setConnectionTrackingSettings(ec2res.ConnectionTrackingConfiguration)
+			} else if cache.needsDeleteOnTermination(attachment, ec2res.Description) {
+				enisWithoutDeleteOnTermination[eniID] = aws.ToString(attachment.AttachmentId)
 			}
 			enisByNetworkCard[int(aws.ToInt32(attachment.NetworkCardIndex))] = append(enisByNetworkCard[int(aws.ToInt32(attachment.NetworkCardIndex))], eniID)
 			// Network Card where EFA-only ENI is attached
@@ -1921,13 +1944,23 @@ func (cache *EC2InstanceMetadataCache) DescribeAllENIs(ctx context.Context) (Des
 	}
 
 	return DescribeAllENIsResult{
-		ENIMetadata:             verifiedENIs,
-		TagMap:                  tagMap,
-		TrunkENI:                trunkENI,
-		EFAENIs:                 efaENIs,
-		EFAOnlyENIByNetworkCard: efaOnlyENIByNetworkCards,
-		ENIsByNetworkCard:       enisByNetworkCard,
+		ENIMetadata:                    verifiedENIs,
+		TagMap:                         tagMap,
+		TrunkENI:                       trunkENI,
+		EFAENIs:                        efaENIs,
+		EFAOnlyENIByNetworkCard:        efaOnlyENIByNetworkCards,
+		ENIsByNetworkCard:              enisByNetworkCard,
+		ENIsWithoutDeleteOnTermination: enisWithoutDeleteOnTermination,
 	}, nil
+}
+
+// needsDeleteOnTermination matches by description because TagENI also tags ENIs that ipamd adopted.
+// An empty attachment instance ID is accepted since IMDS already lists the ENI on this instance.
+func (cache *EC2InstanceMetadataCache) needsDeleteOnTermination(attachment *ec2types.NetworkInterfaceAttachment, description *string) bool {
+	attachedTo := aws.ToString(attachment.InstanceId)
+	return !aws.ToBool(attachment.DeleteOnTermination) && aws.ToString(attachment.AttachmentId) != "" &&
+		(attachedTo == "" || attachedTo == cache.instanceID) &&
+		aws.ToString(description) == eniDescriptionPrefix+cache.instanceID
 }
 
 // convertTagsToSDKTags converts tags in stringMap format to AWS SDK format
@@ -2315,6 +2348,7 @@ func (cache *EC2InstanceMetadataCache) allocIPv6Prefixes(ctx context.Context, en
 }
 
 func isNonRetryableAssignIpv6Err(err error) bool {
+	var awsAPIError smithy.APIError
 	if errors.As(err, &awsAPIError) {
 		switch awsAPIError.ErrorCode() {
 		case "UnauthorizedOperation",
@@ -2773,6 +2807,7 @@ func (cache *EC2InstanceMetadataCache) IsPrimaryENI(eniID string) bool {
 
 func checkAPIErrorAndBroadcastEvent(err error, api string) {
 	log.Debugf("checkAPIErrorAndBroadcastEvent resulted in %v", err)
+	var awsAPIError smithy.APIError
 	if errors.As(err, &awsAPIError) {
 		if awsAPIError.ErrorCode() == "UnauthorizedOperation" {
 			if eventRecorder := eventrecorder.Get(); eventRecorder != nil {
