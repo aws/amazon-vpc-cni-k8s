@@ -227,27 +227,18 @@ func New() (NetworkAPIs, error) {
 	}, nil
 }
 
-// find out the primary interface name
-func findPrimaryInterfaceName(primaryMAC string) (string, error) {
+// findPrimaryInterfaceName returns the name of the primary ENI's link.
+func (n *linuxNetwork) findPrimaryInterfaceName(primaryMAC string) (string, error) {
 	log.Debugf("Trying to find primary interface that has mac : %s", primaryMAC)
 
-	interfaces, err := net.Interfaces()
+	link, err := linkByMac(primaryMAC, n.netLink, retryLinkByMacInterval)
 	if err != nil {
-		log.Errorf("Failed to read all interfaces: %v", err)
-		return "", errors.Wrapf(err, "findPrimaryInterfaceName: failed to find interfaces")
+		log.Errorf("No primary interface found: %v", err)
+		return "", errors.Wrap(err, "findPrimaryInterfaceName: no primary interface found")
 	}
 
-	for _, intf := range interfaces {
-		log.Debugf("Discovered interface: %v, mac: %v", intf.Name, intf.HardwareAddr)
-
-		if strings.Compare(primaryMAC, intf.HardwareAddr.String()) == 0 {
-			log.Infof("Discovered primary interface: %s", intf.Name)
-			return intf.Name, nil
-		}
-	}
-
-	log.Errorf("No primary interface found")
-	return "", errors.New("no primary interface found")
+	log.Infof("Discovered primary interface: %s", link.Attrs().Name)
+	return link.Attrs().Name, nil
 }
 
 func (n *linuxNetwork) enableIPv6() (err error) {
@@ -465,7 +456,7 @@ func (n *linuxNetwork) UpdateHostSNATRules(vpcCIDRs []string, primaryMAC string,
 }
 
 func (n *linuxNetwork) updateHostIptablesRules(vpcCIDRs []string, primaryMAC string, primaryAddr *net.IP) error {
-	primaryIntf, err := findPrimaryInterfaceName(primaryMAC)
+	primaryIntf, err := n.findPrimaryInterfaceName(primaryMAC)
 	if err != nil {
 		return errors.Wrapf(err, "failed to SetupHostNetwork")
 	}
@@ -506,7 +497,7 @@ func (n *linuxNetwork) buildIptablesSNATRules(vpcCIDRs []string, primaryAddr *ne
 	var chains []string
 	chain := "AWS-SNAT-CHAIN-0"
 	log.Debugf("Setup Host Network: iptables -N %s -t nat", chain)
-	if err := ipt.NewChain("nat", chain); err != nil && !chainExistErr(err) {
+	if err := iptableswrapper.CreateChainIfNotExist(ipt, "nat", chain); err != nil {
 		log.Errorf("ipt.NewChain error for chain [%s]: %v", chain, err)
 		return []iptablesRule{}, errors.Wrapf(err, "host network setup: failed to add chain")
 	}
@@ -716,10 +707,6 @@ func computeStaleIptablesRules(ipt iptableswrapper.IPTablesIface, table, chainPr
 	return staleRules, nil
 }
 
-func chainExistErr(err error) bool {
-	return strings.Contains(err.Error(), "Chain already exists")
-}
-
 type iptablesRule struct {
 	name         string
 	shouldExist  bool
@@ -915,6 +902,12 @@ func linkByMac(mac string, netLink netlinkwrapper.NetLink, retryInterval time.Du
 		}
 
 		for _, link := range links {
+			// The CNI plugin gives each pod's host-side veth a random address
+			// without checking it against the node's links, so one may equal an
+			// ENI's address. An ENI is never a veth.
+			if _, isVeth := link.(*netlink.Veth); isVeth {
+				continue
+			}
 			if mac == link.Attrs().HardwareAddr.String() {
 				log.Debugf("Found the Link that uses mac address %s and its index is %d (attempt %d/%d)",
 					mac, link.Attrs().Index, attempt, maxAttemptsLinkByMac)
@@ -1103,7 +1096,31 @@ func setupENINetwork(eniIP string, eniMac string, networkCard int, eniSubnetCIDR
 		log.Debugf("setupENINetwork: skipping rule for Primary IP of ENI %s, conditions IsTrunkENI: %t, RuleExists: %t", eniIP, isTrunkENI, isRuleConfigured)
 	}
 
+	if isTrunkENI {
+		raiseVlanMTUs(netLink, linkIndex, mtu)
+	}
+
 	return nil
+}
+
+// raiseVlanMTUs raises branch ENI VLAN links on the trunk link to the trunk's MTU. The kernel lowers a
+// VLAN along with its parent but never raises it.
+func raiseVlanMTUs(netLink netlinkwrapper.NetLink, trunkLinkIndex int, mtu int) {
+	links, err := netLink.LinkList()
+	if err != nil {
+		log.Warnf("raiseVlanMTUs: failed to list links, not checking VLAN MTUs: %v", err)
+		return
+	}
+	for _, link := range links {
+		vlan, ok := link.(*netlink.Vlan)
+		if !ok || vlan.ParentIndex != trunkLinkIndex || vlan.MTU >= mtu {
+			continue
+		}
+		log.Infof("raiseVlanMTUs: raising MTU of %s from %d to the trunk MTU %d", vlan.Name, vlan.MTU, mtu)
+		if err := netLink.LinkSetMTU(vlan, mtu); err != nil {
+			log.Warnf("raiseVlanMTUs: failed to set MTU %d on %s: %v", mtu, vlan.Name, err)
+		}
+	}
 }
 
 func getRouteTableNumberForENI(networkCard int, eniIP string, mask int, deviceNumber int, maxENIsPerNetworkCard int, isV6 bool, netLink netlinkwrapper.NetLink) (int, bool, error) {
