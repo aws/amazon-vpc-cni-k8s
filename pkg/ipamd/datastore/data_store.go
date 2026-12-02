@@ -80,6 +80,9 @@ const backfillNetworkIface = "unknown"
 // ErrUnknownPod is an error when there is no pod in data store matching pod name, namespace, sandbox id
 var ErrUnknownPod = errors.New("datastore: unknown pod")
 
+// ErrPodUIDMismatch is an error when the pod with a DEL request's name and namespace has a different UID
+var ErrPodUIDMismatch = errors.New("pod UID mismatch")
+
 // ErrNoAvailableIPInDataStore is an error when IPAM cannot assign an IP address from the datastore
 var ErrNoAvailableIPInDataStore = errors.New("AssignPodIPAddress: no available IP/Prefix addresses")
 
