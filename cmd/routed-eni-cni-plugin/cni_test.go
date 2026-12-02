@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/ipamd/datastore"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/networkutils"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/sgpp"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
@@ -887,7 +888,7 @@ func TestCmdDelErrDelNetworkPodUIDMismatch(t *testing.T) {
 	mockC := mock_rpc.NewMockCNIBackendClient(ctrl)
 	mocksRPC.EXPECT().NewCNIBackendClient(conn).Return(mockC)
 	mockC.EXPECT().DelNetwork(gomock.Any(), gomock.Any()).
-		Return(nil, status.Error(codes.Unknown, "pod UID mismatch: got old-uid, expected new-uid"))
+		Return(nil, status.Error(codes.Unknown, datastore.ErrPodUIDMismatch.Error()+": got old-uid, expected new-uid"))
 	mocksNetwork.EXPECT().TeardownPodNetwork(gomock.Any(), gomock.Any()).Return(nil)
 
 	err := del(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork)
