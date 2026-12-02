@@ -49,6 +49,7 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/eventrecorder"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
+	utilsretry "github.com/aws/amazon-vpc-cni-k8s/pkg/utils/retry"
 	"github.com/aws/amazon-vpc-cni-k8s/utils"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 	rcv1alpha1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
@@ -256,6 +257,8 @@ type IPAMContext struct {
 	networkPolicyMode         string
 	enableMultiNICSupport     bool
 	withApiServer             bool
+	// deleteOnTerminationRepairs holds the ENI IDs with a DeleteOnTermination retry running
+	deleteOnTerminationRepairs sync.Map
 }
 
 type kubeletConfig struct {
@@ -581,6 +584,9 @@ func (c *IPAMContext) nodeInit(ctx context.Context) error {
 		if !isTrunkENI && !c.disableENIProvisioning {
 			if err := c.awsClient.TagENI(ctx, eni.ENIID, metadataResult.TagMap[eni.ENIID]); err != nil {
 				return errors.Wrapf(err, "ipamd init: failed to tag managed ENI %v", eni.ENIID)
+			}
+			if attachmentID, ok := metadataResult.ENIsWithoutDeleteOnTermination[eni.ENIID]; ok {
+				c.setDeleteOnTermination(ctx, eni.ENIID, attachmentID)
 			}
 		}
 
@@ -1327,6 +1333,50 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 	return false, insufficientErr
 }
 
+// setDeleteOnTermination covers an ipamd restart between AllocENI attaching an ENI and setting DeleteOnTermination.
+// It retries in the background because that restart is usually an addon rollout, when EC2 throttling is most likely.
+func (c *IPAMContext) setDeleteOnTermination(ctx context.Context, eniID string, attachmentID string) {
+	if _, inFlight := c.deleteOnTerminationRepairs.LoadOrStore(eniID, struct{}{}); inFlight {
+		return
+	}
+	backoff := deleteOnTerminationBackoff()
+	go func() {
+		defer c.deleteOnTerminationRepairs.Delete(eniID)
+		_ = utilsretry.WithBackoffCtx(ctx, backoff, func() error {
+			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			err := c.awsClient.SetDeleteOnTermination(reqCtx, eniID, attachmentID)
+			switch {
+			case err == nil:
+				log.Infof("Set DeleteOnTermination on ENI %s", eniID)
+			case isPermanentDeleteOnTerminationErr(err):
+				log.Warnf("Not retrying DeleteOnTermination on ENI %s: %v", eniID, err)
+				return utilsretry.NewRetriableError(utilsretry.NewRetriable(false), err)
+			default:
+				log.Warnf("Failed to set DeleteOnTermination on ENI %s, will retry: %v", eniID, err)
+				ipamdErrInc("setDeleteOnTerminationErr")
+			}
+			return err
+		})
+	}()
+}
+
+var deleteOnTerminationBackoff = func() utilsretry.Backoff {
+	return utilsretry.NewSimpleBackoff(time.Second, 5*time.Minute, 0.3, 2)
+}
+
+// isPermanentDeleteOnTerminationErr reports errors a retry can't fix: the ENI or attachment is gone, or the IAM role lacks the permission.
+func isPermanentDeleteOnTerminationErr(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "InvalidNetworkInterfaceID.NotFound", "InvalidAttachmentID.NotFound", "UnauthorizedOperation":
+			return true
+		}
+	}
+	return false
+}
+
 // setupENI does following:
 // 1) get route table ID for the ENI
 // 2) add ENI to datastore
@@ -1754,6 +1804,9 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 					log.Errorf("IP pool reconcile: failed to tag managed ENI %v: %v", attachedENI.ENIID, err)
 					ipamdErrInc("eniReconcileAdd")
 					continue
+				}
+				if attachmentID, ok := metadataResult.ENIsWithoutDeleteOnTermination[attachedENI.ENIID]; ok {
+					c.setDeleteOnTermination(ctx, attachedENI.ENIID, attachmentID)
 				}
 			}
 
