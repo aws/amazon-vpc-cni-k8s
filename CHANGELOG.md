@@ -2,7 +2,7 @@
 
 ## v1.23.4
 
-* Bump the Network Policy Agent to `v1.6.0` (@zac-nixon)
+* Bump the Network Policy Agent to `v1.6.0` ([#4012](https://github.com/aws/amazon-vpc-cni-k8s/pull/4012), @zac-nixon)
 * Pack pod IPs into the fullest prefix so unused prefixes can be released ([#3923](https://github.com/aws/amazon-vpc-cni-k8s/pull/3923), @youwalther65)
 * Add `nodeAgent.enableTcpResetOnDeny` to the Helm chart ([#3993](https://github.com/aws/amazon-vpc-cni-k8s/pull/3993), @aaithal)
 * Add `nodeAgent.policyEventLogsScope` to the Helm chart ([#3996](https://github.com/aws/amazon-vpc-cni-k8s/pull/3996), @ishani-das)
