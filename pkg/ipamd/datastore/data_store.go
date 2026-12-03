@@ -335,6 +335,7 @@ const CheckpointFormatVersion = "vpc-cni-ipam/1"
 type CheckpointData struct {
 	Version     string            `json:"version"`
 	Allocations []CheckpointEntry `json:"allocations"`
+	Cooldowns   []CheckpointEntry `json:"cooldowns,omitempty"`
 }
 
 // CheckpointEntry is a "row" in the conceptual IPAM datastore, as stored
@@ -344,6 +345,7 @@ type CheckpointEntry struct {
 	IPv4                string       `json:"ipv4,omitempty"`
 	IPv6                string       `json:"ipv6,omitempty"`
 	AllocationTimestamp int64        `json:"allocationTimestamp"`
+	UnassignedTimestamp int64        `json:"unassignedTimestamp,omitempty"`
 	Metadata            IPAMMetadata `json:"metadata"`
 }
 
@@ -417,6 +419,8 @@ func (ds *DataStore) ReadBackingStore(isv6Enabled bool) error {
 		}
 	}
 
+	ds.restoreCooldownsUnsafe(data.Cooldowns, isv6Enabled)
+
 	// Some entries may have been purged during recovery, so write to backing store
 	if err := ds.writeBackingStoreUnsafe(); err != nil {
 		ds.log.Warnf("Unable to update backing store after restoration: %v", err)
@@ -426,8 +430,48 @@ func (ds *DataStore) ReadBackingStore(isv6Enabled bool) error {
 	return nil
 }
 
+// restoreCooldownsUnsafe puts each checkpointed address back into the cooldown period it was in
+// when the checkpoint was written, so that a restart does not make it immediately assignable.
+func (ds *DataStore) restoreCooldownsUnsafe(cooldowns []CheckpointEntry, isv6Enabled bool) {
+	for _, cooldown := range cooldowns {
+		strAddr := cooldown.IPv4
+		if isv6Enabled {
+			strAddr = cooldown.IPv6
+		}
+		ipAddr := net.ParseIP(strAddr)
+		if ipAddr == nil {
+			continue
+		}
+		unassignedTime := time.Unix(0, cooldown.UnassignedTimestamp)
+		if time.Since(unassignedTime) > ds.ipCooldownPeriod {
+			continue
+		}
+		for _, eni := range ds.eniPool {
+			eniCidrs := eni.AvailableIPv4Cidrs
+			if isv6Enabled {
+				eniCidrs = eni.IPv6Cidrs
+			}
+			for _, cidr := range eniCidrs {
+				if !cidr.Cidr.Contains(ipAddr) {
+					continue
+				}
+				addr, ok := cidr.IPAddresses[ipAddr.String()]
+				if !ok {
+					addr = &AddressInfo{Address: ipAddr.String()}
+					cidr.IPAddresses[ipAddr.String()] = addr
+				}
+				if !addr.Assigned() {
+					addr.UnassignedTime = unassignedTime
+					ds.log.Debugf("Restored cooldown for IP %s, unassigned at %v", addr.Address, unassignedTime.Format(time.RFC3339))
+				}
+			}
+		}
+	}
+}
+
 func (ds *DataStore) writeBackingStoreUnsafe() error {
 	allocations := make([]CheckpointEntry, 0, ds.assigned)
+	var cooldowns []CheckpointEntry
 
 	for _, eni := range ds.eniPool {
 		// Loop through ENI's v4 prefixes
@@ -441,6 +485,11 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 						Metadata:            addr.IPAMMetadata,
 					}
 					allocations = append(allocations, entry)
+				} else if addr.inCoolingPeriod(ds.ipCooldownPeriod) {
+					cooldowns = append(cooldowns, CheckpointEntry{
+						IPv4:                addr.Address,
+						UnassignedTimestamp: addr.UnassignedTime.UnixNano(),
+					})
 				}
 			}
 		}
@@ -455,6 +504,11 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 						Metadata:            addr.IPAMMetadata,
 					}
 					allocations = append(allocations, entry)
+				} else if addr.inCoolingPeriod(ds.ipCooldownPeriod) {
+					cooldowns = append(cooldowns, CheckpointEntry{
+						IPv6:                addr.Address,
+						UnassignedTimestamp: addr.UnassignedTime.UnixNano(),
+					})
 				}
 			}
 		}
@@ -463,6 +517,7 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 	data := CheckpointData{
 		Version:     CheckpointFormatVersion,
 		Allocations: allocations,
+		Cooldowns:   cooldowns,
 	}
 
 	return ds.backingStore.Checkpoint(&data)
@@ -972,6 +1027,7 @@ func (ds *DataStore) assignPodIPAddressUnsafe(addr *AddressInfo, ipamKey IPAMKey
 	addr.IPAMKey = ipamKey // This marks the addr as assigned
 	addr.IPAMMetadata = ipamMetadata
 	addr.AssignedTime = assignedTime
+	addr.UnassignedTime = time.Time{}
 
 	ds.assigned++
 	// Prometheus gauge
@@ -988,6 +1044,7 @@ func (ds *DataStore) unassignPodIPAddressUnsafe(addr *AddressInfo) {
 		addr.Address, addr.IPAMKey)
 	addr.IPAMKey = IPAMKey{} // unassign the addr
 	addr.IPAMMetadata = IPAMMetadata{}
+	addr.UnassignedTime = time.Now()
 	ds.assigned--
 	// Prometheus gauge
 	prometheusmetrics.AssignedIPs.Set(float64(ds.assigned))
@@ -1387,7 +1444,6 @@ func (ds *DataStore) UnassignPodIPAddress(ipamKey IPAMKey) (e *ENI, ip string, d
 		ds.assignPodIPAddressUnsafe(addr, ipamKey, originalIPAMMetadata, originalAssignedTime)
 		return nil, "", 0, -1, 0, err
 	}
-	addr.UnassignedTime = time.Now()
 
 	// Debug log for IP entering cooldown
 	cooldownExpiry := addr.UnassignedTime.Add(ds.ipCooldownPeriod)
