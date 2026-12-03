@@ -23,7 +23,6 @@ import (
 )
 
 const (
-	// ipAssignmentPollInterval is how often a bounded wait re-runs the assignment.
 	ipAssignmentPollInterval = 250 * time.Millisecond
 
 	// ipAssignmentPollJitter spreads the retries of concurrent waiters so they do
@@ -41,12 +40,6 @@ type AssignedIP struct {
 }
 
 // quietLogger forwards every level except Debug, which it drops.
-//
-// A failed IPv4 assignment writes a pool-stats line, a per-CIDR line and a
-// per-ENI line, and the default log level is Debug. A bounded wait re-runs that
-// assignment on every poll tick, so logging each retry in full multiplies those
-// lines by the number of ticks the wait lasts. Warn and above still reach the
-// log, so a retry that takes an address and then fails to persist it reports it.
 type quietLogger struct {
 	logger.Logger
 }
@@ -55,24 +48,8 @@ func (quietLogger) Debugf(string, ...interface{}) {}
 
 func (quietLogger) Debug(string) {}
 
-// AssignPodIPAddressWithBoundedWait assigns ipsRequired addresses to a sandbox,
-// taking one address from each network card's datastore in turn. When every
-// datastore reports ErrNoAvailableIPInDataStore it retries until waitPeriod
-// elapses or ctx ends, so a pod that arrives before the warm pool has refilled
-// is served rather than failed.
-//
-// The period bounds the whole request, not each network card: a pod needing one
-// address waits one period however many network cards the node manages.
-//
-// It is a sibling of AssignPodIPAddress and calls it in a loop rather than
-// reimplementing it. That altitude is deliberate. AssignPodIPAddress itself
-// takes no lock and the leaf assign functions take and release it per attempt,
-// so the datastore lock is free for the whole of every sleep and the
-// unassignments that can satisfy the wait proceed while a caller waits. A wait
-// inside AssignPodIPv4Address would hold the lock under its deferred unlock for
-// the whole body and deadlock against the very operations it waits for.
-//
-// It returns the addresses assigned and the number of attempts made.
+// AssignPodIPAddressWithBoundedWait assigns ipsRequired addresses to a sandbox, waiting up to
+// waitPeriod for the datastores to refill, and returns the addresses and the attempt count.
 func (dsa *DataStoreAccess) AssignPodIPAddressWithBoundedWait(ctx context.Context, ipamKey IPAMKey,
 	ipamMetadata IPAMMetadata, isIPv4Enabled bool, isIPv6Enabled bool, ipsRequired int,
 	waitPeriod time.Duration) ([]AssignedIP, int, error) {
@@ -109,8 +86,6 @@ func (dsa *DataStoreAccess) AssignPodIPAddressWithBoundedWait(ctx context.Contex
 	}
 }
 
-// assignPodIPAddresses makes one pass over the network cards. retry suppresses
-// the diagnostics an earlier identical pass has already written.
 func (dsa *DataStoreAccess) assignPodIPAddresses(ipamKey IPAMKey, ipamMetadata IPAMMetadata,
 	isIPv4Enabled bool, isIPv6Enabled bool, ipsRequired int, retry bool) ([]AssignedIP, error) {
 
@@ -134,9 +109,6 @@ func (dsa *DataStoreAccess) assignPodIPAddresses(ipamKey IPAMKey, ipamMetadata I
 			if !retry {
 				log.Warnf("Failed to assign IPs from network card %d: %v", networkCard, err)
 			}
-			// Keep looking through the other datastores while the pod needs only one
-			// address. Report the exhaustion once the last datastore has also come
-			// up empty.
 			if err == ErrNoAvailableIPInDataStore && ipsRequired == 1 && networkCard != lastCard {
 				continue
 			}

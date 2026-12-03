@@ -70,8 +70,7 @@ const (
 	ipReconcileCooldown = 60 * time.Second
 
 	// defaultIPAssignmentWaitPeriod bounds how long one CNI ADD waits for a pod IP
-	// to become available in the datastore. It is not configurable. Tests set
-	// IPAMContext.ipAssignmentWaitPeriod directly so they need not wait this long.
+	// to become available in the datastore. It is not configurable.
 	defaultIPAssignmentWaitPeriod = 10 * time.Second
 
 	// hyperPodReservedENIs is the number of network card 0 slots used by the HyperPod-owned ENI at device index 0.
