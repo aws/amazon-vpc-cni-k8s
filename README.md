@@ -99,8 +99,9 @@ has refilled. A CNI ADD request that finds no address in the IPAM datastore
 waits up to 10 seconds for one, retrying every 250 milliseconds, and fails if
 the period ends first. The period applies to each request, not to each network
 card: a request for one address waits 10 seconds at the most however many
-network cards the node manages. The `awscni_add_ip_wait_duration_seconds` and
-`awscni_add_ip_waiters` metrics report the wait.
+network cards the node manages. `awscni_add_ip_wait_count` counts the requests
+that waited, and subtracting `awscni_no_available_ip_addresses` from it gives the
+pod starts that found an empty datastore and still got an address.
 
 ## Privileged mode
 
