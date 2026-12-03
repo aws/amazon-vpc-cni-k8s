@@ -4670,3 +4670,67 @@ func TestInitHyperPodDisablesMultiNIC(t *testing.T) {
 	assert.False(t, c.enableMultiNICSupport)
 	assert.Equal(t, []bool{false, true, true}, c.markUnmanagedNetworkCards(efaOnly, enisByCard))
 }
+
+func unfilledDemandContext(t *testing.T, m *testMocks) *IPAMContext {
+	t.Helper()
+	c := &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: testDatastore(),
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   defaultWarmENITarget,
+		maxPods:         110,
+		numNetworkCards: 1,
+	}
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+	return c
+}
+
+func TestUnfilledDemandIsKeyedOnThePodNotTheSandbox(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	for i := 0; i < 50; i++ {
+		c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("default", "pod-a", fmt.Sprintf("sandbox-%d", i)))
+	}
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard),
+		"kubelet retries with a fresh sandbox, so repeated attempts by one pod are one unit of demand")
+
+	c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("other", "pod-a", "sandbox-x"))
+	assert.Equal(t, 2, c.unfilledDemandCount(defaultNetworkCard), "the namespace is part of the identity")
+
+	c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("", "", "sandbox-y"))
+	assert.Equal(t, 3, c.unfilledDemandCount(defaultNetworkCard), "an unnamed pod falls back to the sandbox")
+}
+
+func TestUnfilledDemandExpires(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	c.recordUnfilledDemand(defaultNetworkCard, "default/stale")
+	c.recordUnfilledDemand(defaultNetworkCard, "default/fresh")
+	c.unfilledDemand[defaultNetworkCard]["default/stale"] = time.Now().Add(-unfilledDemandTTL - time.Second)
+
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard),
+		"a pod that stopped retrying stops counting, so a deleted pending pod cannot pin the pool open")
+}
+
+func TestUnfilledDemandIsPerNetworkCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	c.recordUnfilledDemand(defaultNetworkCard, "default/pod-a")
+	c.recordUnfilledDemand(1, "default/pod-a")
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard))
+	assert.Equal(t, 1, c.unfilledDemandCount(1))
+
+	c.clearUnfilledDemand("default/pod-a")
+	assert.Equal(t, 0, c.unfilledDemandCount(defaultNetworkCard))
+	assert.Equal(t, 0, c.unfilledDemandCount(1), "a pod served by one card is no longer demand on any card")
+}

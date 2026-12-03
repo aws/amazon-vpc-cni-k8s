@@ -69,6 +69,9 @@ const (
 	// during reconciliation after being discovered on the EC2 instance metadata.
 	ipReconcileCooldown = 60 * time.Second
 
+	// unfilledDemandTTL is how long a pod counts as waiting for an address after its most recent failed ADD.
+	unfilledDemandTTL = 30 * time.Second
+
 	// hyperPodReservedENIs is the number of network card 0 slots used by the HyperPod-owned ENI at device index 0.
 	// That ENI lives in the service account, so it is filtered out of DescribeAllENIs and never counted as attached.
 	hyperPodReservedENIs = 1
@@ -238,6 +241,8 @@ type IPAMContext struct {
 	warmIPTarget         int
 	minimumIPTarget      int
 	warmPrefixTarget     int
+	unfilledDemand       map[int]map[string]time.Time
+	unfilledDemandLock   sync.Mutex
 	primaryIP            map[string]string // primaryIP is a map from ENI ID to primary IP of that ENI
 	lastNodeIPPoolAction time.Time
 	lastDecreaseIPPool   time.Time
@@ -2028,6 +2033,56 @@ func (c *IPAMContext) verifyAndAddPrefixesToDatastore(ctx context.Context, eni s
 // return true when WARM_IP_TARGET or MINIMUM_IP_TARGET is defined
 func (c *IPAMContext) warmIPTargetsDefined() bool {
 	return c.warmIPTarget != noWarmIPTarget || c.minimumIPTarget != noMinimumIPTarget
+}
+
+// unfilledDemandKey identifies the pod behind a failed ADD, falling back to the sandbox when the pod is unnamed.
+func unfilledDemandKey(namespace, name, containerID string) string {
+	if name == "" {
+		return containerID
+	}
+	return namespace + "/" + name
+}
+
+// recordUnfilledDemand notes that a pod asked for an address on this network card and the data store had none.
+func (c *IPAMContext) recordUnfilledDemand(networkCard int, podKey string) {
+	if podKey == "" {
+		return
+	}
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	if c.unfilledDemand == nil {
+		c.unfilledDemand = make(map[int]map[string]time.Time)
+	}
+	if c.unfilledDemand[networkCard] == nil {
+		c.unfilledDemand[networkCard] = make(map[string]time.Time)
+	}
+	c.unfilledDemand[networkCard][podKey] = time.Now()
+	log.Debugf("Pod %s has no address on network card %d, %d pods now waiting", podKey, networkCard, len(c.unfilledDemand[networkCard]))
+}
+
+// clearUnfilledDemand drops a pod from the waiting set on every network card.
+func (c *IPAMContext) clearUnfilledDemand(podKey string) {
+	if podKey == "" {
+		return
+	}
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	for _, waiting := range c.unfilledDemand {
+		delete(waiting, podKey)
+	}
+}
+
+// unfilledDemandCount returns the number of distinct pods still waiting for an address on this network card.
+func (c *IPAMContext) unfilledDemandCount(networkCard int) int {
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	waiting := c.unfilledDemand[networkCard]
+	for podKey, lastSeen := range waiting {
+		if time.Since(lastSeen) > unfilledDemandTTL {
+			delete(waiting, podKey)
+		}
+	}
+	return len(waiting)
 }
 
 // max pods from instance type mapping file
