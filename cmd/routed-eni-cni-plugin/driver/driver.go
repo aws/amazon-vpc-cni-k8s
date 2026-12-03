@@ -46,8 +46,7 @@ const (
 
 	//Time duration CNI waits for an IPv6 address assigned to an interface
 	//to move to stable state before error'ing out.
-	v6DADTimeout                = 10 * time.Second
-	MAX_MAC_GENERATION_ATTEMPTS = 10
+	v6DADTimeout = 10 * time.Second
 
 	// maxVlanID is the largest valid 802.1Q VLAN id. Branch ENI VLAN ids arrive
 	// via vpc.amazonaws.com/pod-eni annotation
@@ -111,9 +110,10 @@ type createVethPairContext struct {
 	index        int
 	log          logger.Logger
 	hostMACAddr  net.HardwareAddr
+	podIdentity  string
 }
 
-func newCreateVethPairContext(contVethName string, hostVethName string, ipAddr *net.IPNet, mtu int, index int, hostMACAddr net.HardwareAddr, log logger.Logger) *createVethPairContext {
+func newCreateVethPairContext(contVethName string, hostVethName string, ipAddr *net.IPNet, mtu int, index int, hostMACAddr net.HardwareAddr, podIdentity string, log logger.Logger) *createVethPairContext {
 	return &createVethPairContext{
 		contVethName: contVethName,
 		hostVethName: hostVethName,
@@ -124,6 +124,7 @@ func newCreateVethPairContext(contVethName string, hostVethName string, ipAddr *
 		procSys:      procsyswrapper.NewProcSys(),
 		index:        index,
 		hostMACAddr:  hostMACAddr,
+		podIdentity:  podIdentity,
 		log:          log,
 	}
 }
@@ -160,6 +161,13 @@ func (createVethContext *createVethPairContext) run(hostNS ns.NetNS) error {
 		hv, err := createVethContext.netLink.LinkByName(createVethContext.hostVethName)
 		if err != nil {
 			return errors.Wrapf(err, "setup NS network: failed to find host link %q", createVethContext.hostVethName)
+		}
+		// Stamp as soon as the link exists, so a concurrent ADD that computes the same
+		// name can attribute it rather than treating it as unowned.
+		if createVethContext.podIdentity != "" {
+			if err := createVethContext.netLink.LinkSetAlias(hv, hostVethAlias(createVethContext.podIdentity)); err != nil {
+				return errors.Wrapf(err, "setup NS network: failed to stamp ownership alias on host link %q", createVethContext.hostVethName)
+			}
 		}
 		if err := setHostVethV6Sysctls(createVethContext.procSys, createVethContext.hostVethName, createVethContext.log); err != nil {
 			return err
@@ -472,15 +480,11 @@ func (n *linuxNetwork) setupVeth(hostVethName string, contVethName string, netns
 	if err := n.claimHostVethName(hostVethName, podIdentity, netnsPath, log); err != nil {
 		return nil, err
 	}
-	macAddrStr, err := NewMACGenerator().generateUniqueRandomMAC()
+	macAddr, err := generateRandomMAC()
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to generate Unique MAC addr for host side veth")
+		return nil, errors.Wrap(err, "failed to generate MAC addr for host side veth")
 	}
-	macAddr, err := net.ParseMAC(macAddrStr)
-	if err != nil {
-		return nil, errors.Wrapf(err, "failed to parse unique generated mac addr %s", macAddrStr)
-	}
-	createVethContext := newCreateVethPairContext(contVethName, hostVethName, ipAddr, mtu, index, macAddr, log)
+	createVethContext := newCreateVethPairContext(contVethName, hostVethName, ipAddr, mtu, index, macAddr, podIdentity, log)
 	if err := n.ns.WithNetNSPath(netnsPath, createVethContext.run); err != nil {
 		return nil, errors.Wrap(err, "failed to setup veth network")
 	}
@@ -493,12 +497,6 @@ func (n *linuxNetwork) setupVeth(hostVethName string, contVethName string, netns
 		return nil, errors.Wrapf(err, "failed to find hostVeth %s", hostVethName)
 	}
 
-	// Record the owner so a later ADD can check it.
-	if podIdentity != "" {
-		if err := n.netLink.LinkSetAlias(hostVeth, hostVethAlias(podIdentity)); err != nil {
-			return nil, errors.Wrapf(err, "failed to stamp ownership alias on hostVeth %s", hostVethName)
-		}
-	}
 	return hostVeth, nil
 }
 
@@ -514,9 +512,9 @@ func hostVethAlias(podIdentity string) string {
 	return hostVethAliasPrefix + hex.EncodeToString(sum[:])
 }
 
-// claimHostVethName makes hostVethName available for this sandbox, deleting an
-// existing link only when that link can be shown to belong to this sandbox.
-// Otherwise it fails, so the ADD fails rather than the delete proceeding.
+// claimHostVethName makes hostVethName available for this sandbox. A link stamped
+// for another pod is never deleted, so the ADD fails instead. An unstamped link
+// cannot be attributed, so it is reclaimed.
 func (n *linuxNetwork) claimHostVethName(hostVethName string, podIdentity string, netnsPath string, log logger.Logger) error {
 	existing, err := n.netLink.LinkByName(hostVethName)
 	if err != nil {
@@ -526,6 +524,9 @@ func (n *linuxNetwork) claimHostVethName(hostVethName string, podIdentity string
 
 	alias := existing.Attrs().Alias
 	switch {
+	case existing.Type() != "veth":
+		// Never a pod's host veth, whatever its alias says, so not a leftover to reclaim.
+		return errors.Errorf("hostVeth %s already exists and is not a veth, refusing to delete it", hostVethName)
 	case podIdentity != "" && alias == hostVethAlias(podIdentity):
 		// Stamped for this pod. An earlier sandbox of the same pod may still hold the link,
 		// because CNI DEL does not delete it and the kernel only reaps it with the old netns.
@@ -535,16 +536,20 @@ func (n *linuxNetwork) claimHostVethName(hostVethName string, podIdentity string
 		return errors.Errorf("hostVeth %s is owned by another pod, refusing to delete it for pod %q",
 			hostVethName, podIdentity)
 	default:
-		// No stamp, so it predates the alias or is not ours. Fall back to the peer.
+		// Unstamped, so nothing attributes it. Reclaim as the version that created it
+		// did, rather than stranding this pod on a leftover from a deleted one.
 		owned, err := n.hostVethPeerInNetns(existing, netnsPath, log)
-		if err != nil {
-			return errors.Wrapf(err, "unable to establish ownership of existing hostVeth %s, refusing to delete it", hostVethName)
+		switch {
+		case err != nil:
+			log.Warnf("Reclaiming unstamped hostVeth %s for pod %q: could not establish ownership (%v). "+
+				"Matches the behavior of versions before ownership stamping.", hostVethName, podIdentity, err)
+		case owned:
+			log.Debugf("Reclaiming unstamped hostVeth %s whose peer is in netns %s", hostVethName, netnsPath)
+		default:
+			log.Warnf("Reclaiming unstamped hostVeth %s for pod %q: its peer is not in netns %s, so it is a "+
+				"leftover from an earlier pod. Matches the behavior of versions before ownership stamping.",
+				hostVethName, podIdentity, netnsPath)
 		}
-		if !owned {
-			return errors.Errorf("hostVeth %s already exists and its peer is not in netns %s, refusing to delete it",
-				hostVethName, netnsPath)
-		}
-		log.Debugf("Reclaiming unstamped hostVeth %s whose peer is in netns %s", hostVethName, netnsPath)
 	}
 
 	if err := n.netLink.LinkDel(existing); err != nil {
@@ -842,43 +847,25 @@ func buildVlanLink(vlanName string, vlanID int, parentIfIndex int, eniMAC string
 	return &netlink.Vlan{LinkAttrs: la, VlanId: vlanID}
 }
 
-type MACGenerator struct {
-	netlink   netlinkwrapper.NetLink
-	randMACfn func() string
-}
-
-func NewMACGenerator() MACGenerator {
-	return MACGenerator{netlink: netlinkwrapper.NewNetLink(), randMACfn: generateRandomMAC}
-}
-
-func generateRandomMAC() string {
-	mac := make([]byte, 6)
-	rand.Read(mac)
-	// Set the local bit and unset the multicast bit
-	mac[0] = (mac[0] | 2) & 0xfe
-
-	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x",
-		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
-}
-
-// generateUniqueRandomMAC will compare randomly generated Mac to mac addresses of veth already present in host.
-func (m MACGenerator) generateUniqueRandomMAC() (string, error) {
-	ll, err := m.netlink.LinkList()
-	if err != nil {
-		return "", err
+// generateRandomMAC returns a random locally administered unicast MAC address
+// for the host side of a pod's veth pair.
+//
+// The host end gets an explicit address at creation so that the kernel marks
+// it NET_ADDR_SET and systemd-udevd's MACAddressPolicy=persistent leaves it
+// alone. Otherwise udev rewrites the address after creation and the pod's
+// static ARP entry for its gateway no longer matches (#3354).
+//
+// The address is not checked against the node's other links. It does not need
+// to be unique: every veth pair is its own Ethernet segment, host neighbor
+// entries are keyed by interface, and the host ends are never bridged. A check
+// needs a dump of every link on each ADD, and under concurrent pod creation
+// those dumps are interrupted until the ADD fails (#3576).
+func generateRandomMAC() (net.HardwareAddr, error) {
+	mac := make(net.HardwareAddr, 6)
+	if _, err := rand.Read(mac); err != nil {
+		return nil, err
 	}
-	macMap := make(map[string]struct{})
-	for _, link := range ll {
-		if link.Attrs() != nil {
-			macMap[link.Attrs().HardwareAddr.String()] = struct{}{}
-		}
-	}
-
-	for i := 0; i < MAX_MAC_GENERATION_ATTEMPTS; i++ {
-		macAttempt := m.randMACfn()
-		if _, ok := macMap[macAttempt]; !ok {
-			return macAttempt, nil
-		}
-	}
-	return "", errors.New(fmt.Sprintf("failed to generate unique mac after %d attempts.", MAX_MAC_GENERATION_ATTEMPTS))
+	// Set the locally administered bit and clear the multicast bit.
+	mac[0] = (mac[0] | 0x02) & 0xfe
+	return mac, nil
 }

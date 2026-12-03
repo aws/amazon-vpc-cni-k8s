@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.23.4
+
+* Bump the Network Policy Agent to `v1.6.0` ([#4012](https://github.com/aws/amazon-vpc-cni-k8s/pull/4012), @zac-nixon)
+* Pack pod IPs into the fullest prefix so unused prefixes can be released ([#3923](https://github.com/aws/amazon-vpc-cni-k8s/pull/3923), @youwalther65)
+* Add `nodeAgent.enableTcpResetOnDeny` to the Helm chart ([#3993](https://github.com/aws/amazon-vpc-cni-k8s/pull/3993), @aaithal)
+* Add `nodeAgent.policyEventLogsScope` to the Helm chart ([#3996](https://github.com/aws/amazon-vpc-cni-k8s/pull/3996), @ishani-das)
+* Publish the trunk ENI only after its link is configured ([#4000](https://github.com/aws/amazon-vpc-cni-k8s/pull/4000), @zac-nixon)
+* Delete pod network policy state on every CNI DEL teardown path ([#3988](https://github.com/aws/amazon-vpc-cni-k8s/pull/3988), @david-newlin)
+* Tolerate concurrent egress SNAT chain creation ([#3826](https://github.com/aws/amazon-vpc-cni-k8s/pull/3826), @Issacwww)
+* Reclaim an unstamped host veth instead of failing the ADD ([#3991](https://github.com/aws/amazon-vpc-cni-k8s/pull/3991), @haouc)
+* Stop listing every link when choosing the host veth MAC ([#3932](https://github.com/aws/amazon-vpc-cni-k8s/pull/3932), @iaroslav-reflection)
+* JSON-escape env values when generating the CNI conflist ([#4003](https://github.com/aws/amazon-vpc-cni-k8s/pull/4003), @yash97)
+* Start the InsufficientCidr cooldown when subnet discovery skips every ENI ([#3942](https://github.com/aws/amazon-vpc-cni-k8s/pull/3942), @casey-robertson-paypal)
+* Set IPv6 `accept_redirects` to 0 on the host veth and VLAN link ([#3987](https://github.com/aws/amazon-vpc-cni-k8s/pull/3987), @Pavani-Panakanti)
+* Skip ENIs whose EC2 attachment is detaching or detached ([#3913](https://github.com/aws/amazon-vpc-cni-k8s/pull/3913), @bcanvural)
+* Fix the version label in the `awscni_build_info` metric ([#3879](https://github.com/aws/amazon-vpc-cni-k8s/pull/3879), @harbinresearcher)
+* Wait for pods to be deleted before validating host networking teardown in tests ([#3999](https://github.com/aws/amazon-vpc-cni-k8s/pull/3999), @Pavani-Panakanti)
+* Bump the `aws-dependencies` group with 13 updates ([#4007](https://github.com/aws/amazon-vpc-cni-k8s/pull/4007))
+* Bump the `k8s-dependencies` group with 5 updates ([#4006](https://github.com/aws/amazon-vpc-cni-k8s/pull/4006))
+* Bump `github.com/prometheus/common` from 0.72.0 to 0.74.0 ([#4009](https://github.com/aws/amazon-vpc-cni-k8s/pull/4009))
+* Bump `go.opentelemetry.io/otel/trace` from 1.45.0 to 1.47.0 ([#3984](https://github.com/aws/amazon-vpc-cni-k8s/pull/3984))
+
 ## v1.23.3
 
 * Bump the Network Policy Agent to `v1.5.0` ([#3954](https://github.com/aws/amazon-vpc-cni-k8s/pull/3954), [#3966](https://github.com/aws/amazon-vpc-cni-k8s/pull/3966), @Issacwww)
