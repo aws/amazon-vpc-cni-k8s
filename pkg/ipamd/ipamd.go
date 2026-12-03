@@ -894,6 +894,7 @@ func (c *IPAMContext) tryFreeENI(ctx context.Context, networkCard int) {
 		warmIPTarget = DefaultWarmIPTarget
 		minimumIPTarget = DefaultMinimumIPTarget
 	}
+	warmIPTarget = c.demandSizedWarmIPTarget(warmIPTarget, networkCard)
 
 	eni := c.dataStoreAccess.GetDataStore(networkCard).RemoveUnusedENIFromStore(warmIPTarget, minimumIPTarget, c.warmPrefixTarget)
 	if eni == "" {
@@ -2072,6 +2073,21 @@ func (c *IPAMContext) clearUnfilledDemand(podKey string) {
 	}
 }
 
+// demandSizedWarmIPTarget raises the warm IP target to the number of pods waiting for an address, so a pod that
+// was refused an address is not left waiting for a cooldown to expire.
+func (c *IPAMContext) demandSizedWarmIPTarget(warmIPTarget, networkCard int) int {
+	return max(warmIPTarget, c.unfilledDemandCount(networkCard))
+}
+
+// addressesForGrowth returns the address count to size growth against: every free address while no pod
+// is waiting, and only the assignable ones once an ADD has been refused for want of an address.
+func addressesForGrowth(stats *datastore.DataStoreStats, demand int) int {
+	if demand > 0 {
+		return stats.AssignableAddresses()
+	}
+	return stats.AvailableAddresses()
+}
+
 // unfilledDemandCount returns the number of distinct pods still waiting for an address on this network card.
 func (c *IPAMContext) unfilledDemandCount(networkCard int) int {
 	c.unfilledDemandLock.Lock()
@@ -2330,12 +2346,15 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		return 0, 0, false
 	}
 
+	demand := c.unfilledDemandCount(networkCard)
+	warmIPTarget = max(warmIPTarget, demand)
+
 	// Calculating DataStore stats can be expensive, so allow the caller to optionally pass stats it already calculated
 	if stats == nil {
 		stats = c.dataStoreAccess.GetDataStore(networkCard).GetIPStats(ipV4AddrFamily)
 	}
 
-	available := stats.AssignableAddresses()
+	available := addressesForGrowth(stats, demand)
 
 	// short is greater than 0 when we have fewer available IPs than the warm IP target
 	short = max(warmIPTarget-available, 0)
@@ -2343,8 +2362,8 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 	// short is greater than the warm IP target alone when we have fewer total IPs than the minimum target
 	short = max(short, minimumIPTarget-stats.TotalIPs)
 
-	// over is the number of available IPs we have beyond the warm IP target
-	over = max(available-warmIPTarget, 0)
+	// over is the number of assignable IPs we have beyond the warm IP target
+	over = max(stats.AssignableAddresses()-warmIPTarget, 0)
 
 	// over is less than the warm IP target alone if it would imply reducing total IPs below the minimum target
 	over = max(min(over, stats.TotalIPs-minimumIPTarget), 0)
@@ -2359,7 +2378,7 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		// Over will have number of IPs more than needed but with PD we would have allocated in chunks of /28
 		// Say assigned = 1, warm ip target = 16, this will need 2 prefixes. But over will return 15.
 		// Hence we need to check if 'over' number of IPs are needed to maintain the warm targets
-		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+stats.CooldownIPs+c.warmIPTarget, numIPsPerPrefix)
+		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+stats.CooldownIPs+max(c.warmIPTarget, demand), numIPsPerPrefix)
 		prefixNeededForMinIP := datastore.DivCeil(c.minimumIPTarget, numIPsPerPrefix)
 
 		// over will be number of prefixes over than needed but could be spread across used prefixes,
@@ -2800,7 +2819,7 @@ func (c *IPAMContext) isDatastorePoolTooLow() map[int]Decisions {
 			continue
 		}
 
-		available := stats.AssignableAddresses()
+		available := addressesForGrowth(stats, c.unfilledDemandCount(networkCard))
 		poolTooLow := available < totalIPs*warmTarget || (warmTarget == 0 && available == 0)
 		if poolTooLow {
 			log.Debugf("IP pool is too low for Network Card %d: available (%d) < ENI target (%d) * addrsPerENI (%d)", networkCard, available, warmTarget, totalIPs)

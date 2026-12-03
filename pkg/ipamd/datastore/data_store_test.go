@@ -2701,3 +2701,37 @@ func TestAssignPodIPv4AddressRefillsPrefixAfterChurn(t *testing.T) {
 	assert.Equal(t, map[string]int{"10.0.1.0/28": 16, "10.0.2.0/28": 0}, prefixOccupancy(ds, "eni-1"))
 	assert.Equal(t, 1, ds.GetFreePrefixes())
 }
+
+func cidr32(addr string) net.IPNet {
+	return net.IPNet{IP: net.ParseIP(addr), Mask: net.IPv4Mask(255, 255, 255, 255)}
+}
+
+func TestAssignableAddressesExcludesCooldown(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, false, defaultNetworkCard)
+	_ = ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), "")
+	for _, a := range []string{"1.1.1.1", "1.1.1.2", "1.1.1.3"} {
+		_ = ds.AddIPv4CidrToStore("eni-1", cidr32(a), false)
+	}
+
+	keys := []IPAMKey{{"net0", "sandbox-1", "eth0"}, {"net0", "sandbox-2", "eth0"}}
+	for _, k := range keys {
+		_, _, _, err := ds.AssignPodIPv4Address(k, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: k.ContainerID})
+		assert.NoError(t, err)
+	}
+
+	stats := ds.GetIPStats("4")
+	assert.Equal(t, 3, stats.TotalIPs)
+	assert.Equal(t, 2, stats.AssignedIPs)
+	assert.Equal(t, 0, stats.CooldownIPs)
+	assert.Equal(t, 1, stats.AvailableAddresses())
+	assert.Equal(t, 1, stats.AssignableAddresses())
+
+	_, _, _, _, _, err := ds.UnassignPodIPAddress(keys[0])
+	assert.NoError(t, err)
+
+	stats = ds.GetIPStats("4")
+	assert.Equal(t, 1, stats.AssignedIPs)
+	assert.Equal(t, 1, stats.CooldownIPs)
+	assert.Equal(t, 2, stats.AvailableAddresses())
+	assert.Equal(t, 1, stats.AssignableAddresses())
+}
