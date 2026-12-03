@@ -2735,3 +2735,156 @@ func TestAssignableAddressesExcludesCooldown(t *testing.T) {
 	assert.Equal(t, 2, stats.AvailableAddresses())
 	assert.Equal(t, 1, stats.AssignableAddresses())
 }
+
+func clearCooldowns(ds *DataStore, eniID string) {
+	for _, cidr := range ds.eniPool[eniID].AvailableIPv4Cidrs {
+		for _, addr := range cidr.IPAddresses {
+			if !addr.Assigned() {
+				addr.UnassignedTime = time.Time{}
+			}
+		}
+	}
+}
+
+func churnOnePod(t *testing.T, ds *DataStore, sandbox string) {
+	t.Helper()
+	key := IPAMKey{NetworkName: "net0", ContainerID: sandbox, IfName: "eth0"}
+	_, _, _, err := ds.AssignPodIPv4Address(key, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: sandbox})
+	assert.NoError(t, err)
+	_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+}
+
+func TestGetFreeablePrefixesExcludesCoolingAndGetFreePrefixesDoesNot(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, true, defaultNetworkCard)
+	assert.NoError(t, ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), ""))
+	for _, c := range []string{"10.45.0.0/28", "10.45.0.16/28"} {
+		_, ipnet, err := net.ParseCIDR(c)
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore("eni-1", *ipnet, true))
+	}
+	assert.Equal(t, 2, ds.GetFreePrefixes())
+	assert.Equal(t, 2, ds.GetFreeablePrefixes())
+
+	churnOnePod(t, ds, "sandbox-1")
+
+	assert.Equal(t, 2, ds.GetFreePrefixes(),
+		"the growth side keeps counting a prefix with no assigned address, so growth stays gated on demand")
+	assert.Equal(t, 1, ds.GetFreeablePrefixes(),
+		"the release side does not count the prefix holding a cooling address")
+
+	clearCooldowns(ds, "eni-1")
+	assert.Equal(t, 2, ds.GetFreeablePrefixes(), "once the cooldown expires the prefix is freeable again")
+}
+
+func TestRemoveUnusedENIFromStoreHoldsAnENIWarmedByACoolingAddress(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, false, defaultNetworkCard)
+
+	assert.NoError(t, ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), ""))
+	for _, a := range []string{"1.1.1.1", "1.1.1.2"} {
+		assert.NoError(t, ds.AddIPv4CidrToStore("eni-1", net.IPNet{IP: net.ParseIP(a), Mask: net.IPv4Mask(255, 255, 255, 255)}, false))
+	}
+	churnOnePod(t, ds, "sandbox-1")
+
+	assert.NoError(t, ds.AddENI("eni-2", 2, false, false, false, networkutils.CalculateRouteTableId(2, 0), ""))
+	assert.NoError(t, ds.AddIPv4CidrToStore("eni-2", net.IPNet{IP: net.ParseIP("1.1.2.1"), Mask: net.IPv4Mask(255, 255, 255, 255)}, false))
+	ds.eniPool["eni-2"].createTime = time.Time{}
+
+	assert.Equal(t, "", ds.RemoveUnusedENIFromStore(2, 0, 0),
+		"eni-1 holds one free address and one cooling, so eni-2 is still needed to cover a target of two")
+
+	clearCooldowns(ds, "eni-1")
+	assert.Equal(t, "eni-2", ds.RemoveUnusedENIFromStore(2, 0, 0),
+		"once the cooldown expires eni-1 covers the target alone")
+}
+
+func TestRemoveUnusedENIFromStoreHoldsAnENIWarmedByACoolingPrefix(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, true, defaultNetworkCard)
+
+	assert.NoError(t, ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), ""))
+	_, ipnet, err := net.ParseCIDR("10.46.0.0/28")
+	assert.NoError(t, err)
+	assert.NoError(t, ds.AddIPv4CidrToStore("eni-1", *ipnet, true))
+	churnOnePod(t, ds, "sandbox-1")
+
+	assert.NoError(t, ds.AddENI("eni-2", 2, false, false, false, networkutils.CalculateRouteTableId(2, 0), ""))
+	_, ipnet, err = net.ParseCIDR("10.46.0.16/28")
+	assert.NoError(t, err)
+	assert.NoError(t, ds.AddIPv4CidrToStore("eni-2", *ipnet, true))
+	ds.eniPool["eni-2"].createTime = time.Time{}
+
+	assert.Equal(t, "", ds.RemoveUnusedENIFromStore(0, 0, 1),
+		"eni-1's prefix holds a cooling address, so eni-2 is still needed to cover a warm prefix target of one")
+
+	clearCooldowns(ds, "eni-1")
+	assert.Equal(t, "eni-2", ds.RemoveUnusedENIFromStore(0, 0, 1),
+		"once the cooldown expires eni-1's prefix covers the target alone")
+}
+
+func TestFindFreeableCidrsExcludesCooling(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, false, defaultNetworkCard)
+	_ = ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), "")
+	for _, a := range []string{"1.1.1.1", "1.1.1.2", "1.1.1.3"} {
+		_ = ds.AddIPv4CidrToStore("eni-1", cidr32(a), false)
+	}
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 3, "nothing assigned, nothing cooling: all three are freeable")
+
+	key := IPAMKey{"net0", "sandbox-1", "eth0"}
+	_, _, _, err := ds.AssignPodIPv4Address(key, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "p1"})
+	assert.NoError(t, err)
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 2, "one assigned: two freeable")
+
+	_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 2, "the vacated address is cooling, so still only two freeable")
+
+	os.Setenv(envIPCooldownPeriod, "0")
+	defer os.Unsetenv(envIPCooldownPeriod)
+	dsNoCooldown := NewDataStore(Testlog, NullCheckpoint{}, false, defaultNetworkCard)
+	_ = dsNoCooldown.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), "")
+	_ = dsNoCooldown.AddIPv4CidrToStore("eni-1", cidr32("1.1.1.1"), false)
+	_, _, _, err = dsNoCooldown.AssignPodIPv4Address(key, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "p1"})
+	assert.NoError(t, err)
+	_, _, _, _, _, err = dsNoCooldown.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+	assert.Len(t, dsNoCooldown.FindFreeableCidrs("eni-1"), 1, "IP_COOLDOWN_PERIOD=0 means no reuse window, so the address is freeable")
+}
+
+func TestFindFreeableCidrsExcludesCoolingInPrefixMode(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, true, defaultNetworkCard)
+	_ = ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), "")
+	_, prefix1, _ := net.ParseCIDR("10.0.0.0/28")
+	_, prefix2, _ := net.ParseCIDR("10.0.0.16/28")
+	_ = ds.AddIPv4CidrToStore("eni-1", *prefix1, true)
+	_ = ds.AddIPv4CidrToStore("eni-1", *prefix2, true)
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 2)
+
+	key := IPAMKey{"net0", "sandbox-1", "eth0"}
+	_, _, _, err := ds.AssignPodIPv4Address(key, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "p1"})
+	assert.NoError(t, err)
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 1)
+
+	_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+	assert.Len(t, ds.FindFreeableCidrs("eni-1"), 1,
+		"the prefix the pod vacated holds a cooling address, so only the untouched prefix is freeable")
+}
+
+func TestGetDeletableENIRespectsCoolingAndPods(t *testing.T) {
+	ds := NewDataStore(Testlog, NullCheckpoint{}, false, defaultNetworkCard)
+	_ = ds.AddENI("eni-primary", 0, true, false, false, networkutils.CalculateRouteTableId(0, 0), "")
+	_ = ds.AddENI("eni-sec", 1, false, false, false, networkutils.CalculateRouteTableId(1, 0), "")
+	_ = ds.AddIPv4CidrToStore("eni-sec", cidr32("1.1.1.1"), false)
+	ds.eniPool["eni-sec"].createTime = ds.eniPool["eni-sec"].createTime.Add(-2 * minENILifeTime)
+
+	assert.Equal(t, "eni-sec", ds.getDeletableENI(0, 0, 0).ID, "idle secondary ENI is deletable")
+
+	key := IPAMKey{"net0", "sandbox-1", "eth0"}
+	_, _, _, err := ds.AssignPodIPv4Address(key, IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "p1"})
+	assert.NoError(t, err)
+	assert.Nil(t, ds.getDeletableENI(0, 0, 0), "an ENI with a pod on it is never deletable")
+
+	_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+	assert.Nil(t, ds.getDeletableENI(0, 0, 0), "an ENI holding a cooling address is never deletable, even at a zero warm target")
+}

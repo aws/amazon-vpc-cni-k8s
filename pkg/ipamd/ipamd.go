@@ -1612,7 +1612,7 @@ func (c *IPAMContext) computeExtraPrefixesOverWarmTarget(networkCard int) int {
 		return 0
 	}
 
-	freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+	freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 	over := max(freePrefixes-c.warmPrefixTarget, 0)
 
 	stats := c.dataStoreAccess.GetDataStore(networkCard).GetIPStats(ipV4AddrFamily)
@@ -2384,7 +2384,7 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		// over will be number of prefixes over than needed but could be spread across used prefixes,
 		// say, after couple of pod churns, 3 prefixes are allocated with 1 IP each assigned and warm ip target is 15
 		// (J : is this needed? since we have to walk thru the loop of prefixes)
-		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 		overPrefix := max(min(freePrefixes, stats.TotalPrefixes-prefixNeededForWarmIP), 0)
 		overPrefix = max(min(overPrefix, stats.TotalPrefixes-prefixNeededForMinIP), 0)
 		return shortPrefix, overPrefix, true
@@ -2839,7 +2839,7 @@ func (c *IPAMContext) isDatastorePoolTooHigh(stats *datastore.DataStoreStats, ne
 
 	// For the existing ENIs check if we can cleanup prefixes
 	if c.warmPrefixTargetDefined() {
-		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 		poolTooHigh := freePrefixes > c.warmPrefixTarget
 		if poolTooHigh {
 			log.Debugf("Prefix pool is high so might be able to deallocate - free prefixes: %d, warm prefix target: %d from NetworkCard %d", freePrefixes, c.warmPrefixTarget, networkCard)

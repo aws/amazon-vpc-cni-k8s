@@ -1566,8 +1566,7 @@ func (ds *DataStore) GetENICIDRs(eniID string) ([]string, []string, error) {
 	return ipPool, prefixPool, nil
 }
 
-// GetFreePrefixes returns the number of prefixes that have no IPs assigned to a pod and no IPs in
-// cooldown, since IPs in cooldown cannot be assigned to pods until their cooldown expires.
+// GetFreePrefixes return free prefixes
 func (ds *DataStore) GetFreePrefixes() int {
 	ds.lock.Lock()
 	defer ds.lock.Unlock()
@@ -1575,12 +1574,29 @@ func (ds *DataStore) GetFreePrefixes() int {
 	freePrefixes := 0
 	for _, other := range ds.eniPool {
 		for _, otherPrefixes := range other.AvailableIPv4Cidrs {
-			if otherPrefixes.IsPrefix && ds.isFreeCidr(otherPrefixes) {
+			if otherPrefixes.IsPrefix && otherPrefixes.AssignedIPAddressesInCidr() == 0 {
 				freePrefixes++
 			}
 		}
 	}
 	return freePrefixes
+}
+
+// GetFreeablePrefixes returns the number of prefixes that have no address assigned to a pod and
+// none in its cooldown period.
+func (ds *DataStore) GetFreeablePrefixes() int {
+	ds.lock.Lock()
+	defer ds.lock.Unlock()
+
+	freeablePrefixes := 0
+	for _, other := range ds.eniPool {
+		for _, otherPrefixes := range other.AvailableIPv4Cidrs {
+			if otherPrefixes.IsPrefix && ds.isFreeCidr(otherPrefixes) {
+				freeablePrefixes++
+			}
+		}
+	}
+	return freeablePrefixes
 }
 
 // getFreeIPv4AddrfromCidr returs a free IP/32 address from CIDR
