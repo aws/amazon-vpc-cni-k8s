@@ -69,6 +69,11 @@ const (
 	// during reconciliation after being discovered on the EC2 instance metadata.
 	ipReconcileCooldown = 60 * time.Second
 
+	// defaultIPAssignmentWaitPeriod bounds how long one CNI ADD waits for a pod IP
+	// to become available in the datastore. It is not configurable. Tests set
+	// IPAMContext.ipAssignmentWaitPeriod directly so they need not wait this long.
+	defaultIPAssignmentWaitPeriod = 10 * time.Second
+
 	// hyperPodReservedENIs is the number of network card 0 slots used by the HyperPod-owned ENI at device index 0.
 	// That ENI lives in the service account, so it is filtered out of DescribeAllENIs and never counted as attached.
 	hyperPodReservedENIs = 1
@@ -207,10 +212,6 @@ const (
 	// Enable Multi NIC support in CNI
 	// This configures the ENIs on Network Card > 0 which is be used by pods that require multi-nic attachments
 	envEnableMultiNICSupport = "ENABLE_MULTI_NIC"
-
-	envIPAssignmentWaitPeriod = "IP_ASSIGNMENT_WAIT_PERIOD"
-
-	defaultIPAssignmentWaitPeriod = 10
 
 	// Scale config for network cards > 0
 	DefaultWarmIPTarget    = 1
@@ -451,7 +452,7 @@ func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPA
 	c.enableManageUntaggedMode = enableManageUntaggedMode()
 	c.enablePodIPAnnotation = EnablePodIPAnnotation()
 	c.enableMultiNICSupport = enableMultiNICSupport()
-	c.ipAssignmentWaitPeriod = getIPAssignmentWaitPeriod()
+	c.ipAssignmentWaitPeriod = defaultIPAssignmentWaitPeriod
 	c.networkPolicyMode, err = getNetworkPolicyMode()
 	if err != nil {
 		return nil, err
@@ -2142,16 +2143,6 @@ func EnablePodENI() bool {
 
 func enableMultiNICSupport() bool {
 	return utils.GetBoolAsStringEnvVar(envEnableMultiNICSupport, false)
-}
-
-func getIPAssignmentWaitPeriod() time.Duration {
-	waitPeriod, err, input := utils.GetIntFromStringEnvVar(envIPAssignmentWaitPeriod, defaultIPAssignmentWaitPeriod)
-	if err != nil || waitPeriod < 0 {
-		log.Errorf("%s must be a non-negative integer number of seconds, %q is invalid, falling back to %d",
-			envIPAssignmentWaitPeriod, input, defaultIPAssignmentWaitPeriod)
-		waitPeriod = defaultIPAssignmentWaitPeriod
-	}
-	return time.Duration(waitPeriod) * time.Second
 }
 
 func getNetworkPolicyMode() (string, error) {

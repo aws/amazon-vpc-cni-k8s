@@ -17,7 +17,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +32,10 @@ import (
 )
 
 const waitTestClientVersion = "1.2.3"
+
+// waitTestNoSleep is shorter than the datastore's retry interval, so an elapsed
+// time under it proves the request returned without waiting for a retry tick.
+const waitTestNoSleep = 200 * time.Millisecond
 
 type waitTestEnv struct {
 	server *server
@@ -92,17 +95,9 @@ func waitTestCardIP(card, index int) net.IPNet {
 }
 
 func resetWaitTestMetrics() {
-	prometheusmetrics.AddIPWaitDuration = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Name:    "awscni_add_ip_wait_duration_seconds",
-			Help:    "The duration a CNI ADD spent waiting for a pod IP to become available in the datastore",
-			Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 7.5, 10},
-		},
-		[]string{"result"},
-	)
-	prometheusmetrics.AddIPWaiters = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "awscni_add_ip_waiters",
-		Help: "The number of CNI ADD requests currently waiting for a pod IP",
+	prometheusmetrics.AddIPWaitCnt = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "awscni_add_ip_wait_count",
+		Help: "The number of pod IP assignments that waited for an address to become available in the datastore",
 	})
 	prometheusmetrics.NoAvailableIPAddrs = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "awscni_no_available_ip_addresses",
@@ -147,10 +142,10 @@ func TestWaitPeriodZeroIsOnePass(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.False(t, resp.Success)
-	assert.Less(t, elapsed, ipAssignmentPollInterval,
+	assert.Less(t, elapsed, waitTestNoSleep,
 		"with the wait disabled the pass must run once and return without sleeping")
-	assert.Equal(t, 0, testutil.CollectAndCount(prometheusmetrics.AddIPWaitDuration),
-		"a disabled wait must not record a wait duration")
+	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.AddIPWaitCnt),
+		"a disabled wait must not be counted as a wait")
 	assert.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.NoAvailableIPAddrs))
 }
 
@@ -168,9 +163,8 @@ func TestWaitTimeoutReturnsTodaysError(t *testing.T) {
 	assert.Empty(t, resp.IPAllocationMetadata)
 	assert.GreaterOrEqual(t, elapsed, period)
 	assert.Less(t, elapsed, 2*period)
-	assert.Equal(t, 1, testutil.CollectAndCount(prometheusmetrics.AddIPWaitDuration))
-	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.AddIPWaiters),
-		"the waiter gauge must return to zero")
+	assert.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.AddIPWaitCnt),
+		"the counter must advance once per request that waits, not once per attempt")
 	assert.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.NoAvailableIPAddrs))
 }
 
@@ -195,8 +189,7 @@ func TestWaiterServedMidWait(t *testing.T) {
 	assert.Equal(t, "10.0.0.2", resp.IPAllocationMetadata[0].IPv4Addr)
 	assert.GreaterOrEqual(t, elapsed, arrival)
 	assert.Less(t, elapsed, period)
-	assert.Equal(t, 1, testutil.CollectAndCount(prometheusmetrics.AddIPWaitDuration))
-	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.AddIPWaiters))
+	assert.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.AddIPWaitCnt))
 	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.NoAvailableIPAddrs),
 		"an ADD served mid-wait is not a failed assignment")
 }
@@ -230,9 +223,9 @@ func TestNonExhaustionErrorFailsFast(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.False(t, resp.Success)
-	assert.Less(t, elapsed, ipAssignmentPollInterval,
+	assert.Less(t, elapsed, waitTestNoSleep,
 		"an error other than datastore exhaustion must not be retried")
-	assert.Equal(t, 0, testutil.CollectAndCount(prometheusmetrics.AddIPWaitDuration))
+	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.AddIPWaitCnt))
 	assert.Equal(t, float64(0), testutil.ToFloat64(prometheusmetrics.NoAvailableIPAddrs))
 }
 
@@ -250,10 +243,20 @@ func TestPartialMultiNICReentryIsIdempotent(t *testing.T) {
 		_ = env.stores[2].AddIPv4CidrToStore(waitTestENIID(2), waitTestCardIP(2, 0), false)
 	}()
 
+	start := time.Now()
 	resp, err := env.server.AddNetwork(context.Background(), waitTestAddRequest("cid", true))
+	elapsed := time.Since(start)
 
 	require.NoError(t, err)
 	assert.True(t, resp.Success)
+
+	// Without these two the fixture could serve every card on the first pass and
+	// the test would assert nothing about re-entry.
+	require.GreaterOrEqual(t, elapsed, arrival,
+		"the third card was already populated, so the retry loop was never entered")
+	require.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.AddIPWaitCnt),
+		"the request did not enter the wait, so re-entry was never exercised")
+
 	require.Len(t, resp.IPAllocationMetadata, 3,
 		"a pod partly served on earlier cards must not double-append on re-entry")
 
@@ -262,6 +265,8 @@ func TestPartialMultiNICReentryIsIdempotent(t *testing.T) {
 		assert.False(t, seen[md.IPv4Addr], "address %s appears twice", md.IPv4Addr)
 		seen[md.IPv4Addr] = true
 	}
+	assert.Equal(t, 1, env.stores[0].GetIPStats("4").AssignedIPs,
+		"a retried pass assigned a second address on an already-served card")
 }
 
 func TestDatastoreLockIsFreeThroughoutWait(t *testing.T) {
@@ -346,30 +351,23 @@ func TestDelNetworkCompletesWhileAddsAreWaiting(t *testing.T) {
 		"a DEL must not block behind parked ADDs, took %s", elapsed)
 }
 
-func TestGetIPAssignmentWaitPeriod(t *testing.T) {
-	defaultPeriod := time.Duration(defaultIPAssignmentWaitPeriod) * time.Second
-	tests := []struct {
-		name  string
-		set   bool
-		value string
-		want  time.Duration
-	}{
-		{"unset falls back to the default", false, "", defaultPeriod},
-		{"ten seconds", true, "10", 10 * time.Second},
-		{"zero disables the wait", true, "0", 0},
-		{"empty string is invalid", true, "", defaultPeriod},
-		{"non numeric is invalid", true, "abc", defaultPeriod},
-		{"negative is invalid", true, "-1", defaultPeriod},
-		{"a duration string is invalid", true, "10s", defaultPeriod},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.NoError(t, os.Unsetenv(envIPAssignmentWaitPeriod))
-			if tt.set {
-				require.NoError(t, os.Setenv(envIPAssignmentWaitPeriod, tt.value))
-				defer os.Unsetenv(envIPAssignmentWaitPeriod)
-			}
-			assert.Equal(t, tt.want, getIPAssignmentWaitPeriod())
-		})
-	}
+func TestWaitEndsWhenTheClientGivesUp(t *testing.T) {
+	const period = 10 * time.Second
+	const giveUpAfter = 300 * time.Millisecond
+	env := newWaitTestEnv(t, 1, 0, period)
+	defer env.mocks.ctrl.Finish()
+
+	ctx, cancel := context.WithTimeout(context.Background(), giveUpAfter)
+	defer cancel()
+
+	start := time.Now()
+	resp, err := env.server.AddNetwork(ctx, waitTestAddRequest("cid", false))
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.False(t, resp.Success)
+	assert.GreaterOrEqual(t, elapsed, giveUpAfter)
+	assert.Less(t, elapsed, period,
+		"a cancelled request must stop waiting rather than run to the bound, took %s", elapsed)
+	assert.Equal(t, float64(1), testutil.ToFloat64(prometheusmetrics.NoAvailableIPAddrs))
 }

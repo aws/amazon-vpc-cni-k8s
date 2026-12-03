@@ -708,28 +708,38 @@ func (ds *DataStore) AddIPv6CidrToStore(eniID string, ipv6Cidr net.IPNet, isPref
 
 func (ds *DataStore) AssignPodIPAddress(ipamKey IPAMKey, ipamMetadata IPAMMetadata, isIPv4Enabled bool, isIPv6Enabled bool) (ipv4Address string,
 	ipv6Address string, deviceNumber int, routeTableId int, err error) {
+	return ds.assignPodIPAddress(ipamKey, ipamMetadata, isIPv4Enabled, isIPv6Enabled, ds.log)
+}
+
+func (ds *DataStore) assignPodIPAddress(ipamKey IPAMKey, ipamMetadata IPAMMetadata, isIPv4Enabled bool, isIPv6Enabled bool,
+	log logger.Logger) (ipv4Address string, ipv6Address string, deviceNumber int, routeTableID int, err error) {
 	//Currently it's either v4 or v6. Dual Stack mode isn't supported.
 	if isIPv4Enabled {
-		ipv4Address, deviceNumber, routeTableId, err = ds.AssignPodIPv4Address(ipamKey, ipamMetadata)
+		ipv4Address, deviceNumber, routeTableID, err = ds.assignPodIPv4Address(ipamKey, ipamMetadata, log)
 	} else if isIPv6Enabled {
-		ipv6Address, deviceNumber, routeTableId, err = ds.AssignPodIPv6Address(ipamKey, ipamMetadata)
+		ipv6Address, deviceNumber, routeTableID, err = ds.assignPodIPv6Address(ipamKey, ipamMetadata, log)
 	}
-	return ipv4Address, ipv6Address, deviceNumber, routeTableId, err
+	return ipv4Address, ipv6Address, deviceNumber, routeTableID, err
 }
 
 // AssignPodIPv6Address assigns an IPv6 address to a pod.
 // Returns the assigned IPv6 address, device number, route table ID, and an error.
 func (ds *DataStore) AssignPodIPv6Address(ipamKey IPAMKey, ipamMetadata IPAMMetadata) (ipv6Address string, deviceNumber int, routeTableId int, err error) {
+	return ds.assignPodIPv6Address(ipamKey, ipamMetadata, ds.log)
+}
+
+func (ds *DataStore) assignPodIPv6Address(ipamKey IPAMKey, ipamMetadata IPAMMetadata,
+	log logger.Logger) (ipv6Address string, deviceNumber int, routeTableID int, err error) {
 	ds.lock.Lock()
 	defer ds.lock.Unlock()
 
 	if !ds.isPDEnabled {
 		return "", -1, 0, fmt.Errorf("PD is not enabled. V6 is only supported in PD mode")
 	}
-	ds.log.Debugf("AssignPodIPv6Address: IPv6 address pool stats: assigned %d", ds.assigned)
+	log.Debugf("AssignPodIPv6Address: IPv6 address pool stats: assigned %d", ds.assigned)
 
 	if eni, _, addr := ds.eniPool.FindAddressForSandbox(ipamKey); addr != nil {
-		ds.log.Infof("AssignPodIPv6Address: duplicate pod assign for sandbox %s", ipamKey)
+		log.Infof("AssignPodIPv6Address: duplicate pod assign for sandbox %s", ipamKey)
 		return addr.Address, eni.DeviceNumber, eni.RouteTableID, nil
 	}
 
@@ -737,7 +747,7 @@ func (ds *DataStore) AssignPodIPv6Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 	for _, eni := range ds.eniPool {
 		// Skip ENIs that are excluded from pod IP allocation
 		if eni.IsExcludedForPodIPs {
-			ds.log.Debugf("Skipping ENI %s as it is excluded from pod IP allocation", eni.ID)
+			log.Debugf("Skipping ENI %s as it is excluded from pod IP allocation", eni.ID)
 			continue
 		}
 
@@ -750,18 +760,18 @@ func (ds *DataStore) AssignPodIPv6Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 			}
 			ipv6Address, err = ds.getFreeIPv6AddrFromCidr(V6Cidr)
 			if err != nil {
-				ds.log.Debugf("Unable to get IP address from prefix: %v", err)
+				log.Debugf("Unable to get IP address from prefix: %v", err)
 				//In v6 mode, we (should) only have one CIDR/Prefix. So, we can bail out but we will let the loop
 				//exit instead.
 				continue
 			}
-			ds.log.Debugf("New v6 IP from PD pool- %s", ipv6Address)
+			log.Debugf("New v6 IP from PD pool- %s", ipv6Address)
 			addr := &AddressInfo{Address: ipv6Address}
 			V6Cidr.IPAddresses[ipv6Address] = addr
 
 			ds.assignPodIPAddressUnsafe(addr, ipamKey, ipamMetadata, time.Now())
 			if err := ds.writeBackingStoreUnsafe(); err != nil {
-				ds.log.Warnf("Failed to update backing store: %v", err)
+				log.Warnf("Failed to update backing store: %v", err)
 				// Important! Unwind assignment
 				ds.unassignPodIPAddressUnsafe(addr)
 				//Remove the IP from eni DB
@@ -779,20 +789,25 @@ func (ds *DataStore) AssignPodIPv6Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 // AssignPodIPv4Address assigns an IPv4 address to pod
 // It returns the assigned IPv4 address, device number, route table ID, and error
 func (ds *DataStore) AssignPodIPv4Address(ipamKey IPAMKey, ipamMetadata IPAMMetadata) (ipv4address string, deviceNumber int, routeTableId int, err error) {
+	return ds.assignPodIPv4Address(ipamKey, ipamMetadata, ds.log)
+}
+
+func (ds *DataStore) assignPodIPv4Address(ipamKey IPAMKey, ipamMetadata IPAMMetadata,
+	log logger.Logger) (ipv4address string, deviceNumber int, routeTableID int, err error) {
 	ds.lock.Lock()
 	defer ds.lock.Unlock()
 
-	ds.log.Debugf("AssignPodIPv4Address: IP address pool stats: total %d, assigned %d", ds.total, ds.assigned)
+	log.Debugf("AssignPodIPv4Address: IP address pool stats: total %d, assigned %d", ds.total, ds.assigned)
 
 	if eni, _, addr := ds.eniPool.FindAddressForSandbox(ipamKey); addr != nil {
-		ds.log.Infof("AssignPodIPv4Address: duplicate pod assign for sandbox %s", ipamKey)
+		log.Infof("AssignPodIPv4Address: duplicate pod assign for sandbox %s", ipamKey)
 		return addr.Address, eni.DeviceNumber, eni.RouteTableID, nil
 	}
 
 	for _, eni := range ds.eniPool {
 		// Skip ENIs that are excluded from pod IP allocation
 		if eni.IsExcludedForPodIPs {
-			ds.log.Debugf("Skipping ENI %s as it is excluded from pod IP allocation", eni.ID)
+			log.Debugf("Skipping ENI %s as it is excluded from pod IP allocation", eni.ID)
 			continue
 		}
 
@@ -804,11 +819,11 @@ func (ds *DataStore) AssignPodIPv4Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 			if (ds.isPDEnabled && availableCidr.IsPrefix) || (!ds.isPDEnabled && !availableCidr.IsPrefix) {
 				strPrivateIPv4, err = ds.getFreeIPv4AddrfromCidr(availableCidr)
 				if err != nil {
-					ds.log.Debugf("Unable to get IP address from CIDR: %v", err)
+					log.Debugf("Unable to get IP address from CIDR: %v", err)
 					// Check in next CIDR
 					continue
 				}
-				ds.log.Debugf("New IP from CIDR pool- %s", strPrivateIPv4)
+				log.Debugf("New IP from CIDR pool- %s", strPrivateIPv4)
 				if availableCidr.IPAddresses == nil {
 					availableCidr.IPAddresses = make(map[string]*AddressInfo)
 				}
@@ -826,18 +841,18 @@ func (ds *DataStore) AssignPodIPv4Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 				// addr is nil when we are using a new IP from prefix or SIP pool
 				// if addr is out of cooldown or not assigned, we can reuse addr
 				addr = &AddressInfo{Address: strPrivateIPv4}
-				ds.log.Debugf("Allocating new IP %s from CIDR %s for pod", strPrivateIPv4, availableCidr.Cidr.String())
+				log.Debugf("Allocating new IP %s from CIDR %s for pod", strPrivateIPv4, availableCidr.Cidr.String())
 			} else if !addr.UnassignedTime.IsZero() {
 				// IP was previously used and is being reassigned
 				timeSinceFree := time.Since(addr.UnassignedTime)
-				ds.log.Debugf("Reassigning IP %s (was free for %v)", addr.Address, timeSinceFree.Round(time.Second))
+				log.Debugf("Reassigning IP %s (was free for %v)", addr.Address, timeSinceFree.Round(time.Second))
 			}
 
 			availableCidr.IPAddresses[strPrivateIPv4] = addr
 			ds.assignPodIPAddressUnsafe(addr, ipamKey, ipamMetadata, time.Now())
 
 			if err := ds.writeBackingStoreUnsafe(); err != nil {
-				ds.log.Warnf("Failed to update backing store: %v", err)
+				log.Warnf("Failed to update backing store: %v", err)
 				// Important! Unwind assignment
 				ds.unassignPodIPAddressUnsafe(addr)
 				// Remove the IP from eni DB
@@ -850,7 +865,7 @@ func (ds *DataStore) AssignPodIPv4Address(ipamKey IPAMKey, ipamMetadata IPAMMeta
 			prometheusmetrics.EniIPsInUse.WithLabelValues(eni.ID).Inc()
 			return addr.Address, eni.DeviceNumber, eni.RouteTableID, nil
 		}
-		ds.log.Debugf("AssignPodIPv4Address: ENI %s does not have available addresses", eni.ID)
+		log.Debugf("AssignPodIPv4Address: ENI %s does not have available addresses", eni.ID)
 	}
 
 	return "", -1, 0, ErrNoAvailableIPInDataStore

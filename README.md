@@ -94,6 +94,14 @@ For example, a m4.4xlarge node can have up to 8 ENIs, and each ENI can have up t
 
 For a detailed explanation, see [`WARM_ENI_TARGET`, `WARM_IP_TARGET` and `MINIMUM_IP_TARGET`](https://github.com/aws/amazon-vpc-cni-k8s/blob/master/docs/eni-and-ip-target.md).
 
+Pod networking is allocated on demand, so a pod can arrive before the warm pool
+has refilled. A CNI ADD request that finds no address in the IPAM datastore
+waits up to 10 seconds for one, retrying every 250 milliseconds, and fails if
+the period ends first. The period applies to each request, not to each network
+card: a request for one address waits 10 seconds at the most however many
+network cards the node manages. The `awscni_add_ip_wait_duration_seconds` and
+`awscni_add_ip_waiters` metrics report the wait.
+
 ## Privileged mode
 
 VPC CNI makes use of privileged mode (`privileged: true`) in the manifest for its `aws-vpc-cni-init` and `aws-eks-nodeagent` containers. `aws-vpc-cni-init` container requires elevated privilege to set the networking kernel parameters while `aws-eks-nodeagent` container requires these privileges for attaching BPF probes to enforce network policy
@@ -722,17 +730,6 @@ Specifies the number of seconds an IP address is in cooldown after pod deletion.
 
 **Note:** 0 is a supported value, however it is highly discouraged.
 **Note:** Higher cooldown periods may lead to a higher number of EC2 API calls as IPs are in cooldown cache.
-
-#### `IP_ASSIGNMENT_WAIT_PERIOD` (v1.24.0+)
-
-Type: Integer as a String
-
-Default: `10`
-
-Specifies the number of seconds a CNI ADD request waits for a pod IP address in the IPAM datastore. During this period, the request tries each managed network card until an IP address becomes available. If the period ends before an IP address becomes available, the request fails. Set the value to `0` to make the request fail immediately, which is the behavior of releases before v1.24.0.
-
-**Note:** The period applies to each request, not to each network card. A request for one IP address waits for one `IP_ASSIGNMENT_WAIT_PERIOD` at the most.
-**Note:** The `awscni_add_ip_wait_duration_seconds` and `awscni_add_ip_waiters` metrics show the effect of this value.
 
 #### `DISABLE_POD_V6` (v1.15.0+)
 
