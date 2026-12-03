@@ -1579,7 +1579,7 @@ func (c *IPAMContext) shouldRemoveExtraENIs(stats *datastore.DataStoreStats, net
 		return true
 	}
 
-	available := stats.AvailableAddresses()
+	available := stats.AssignableAddresses()
 	var shouldRemoveExtra bool
 
 	// We need the +1 to make sure we are not going below the WARM_ENI_TARGET/WARM_PREFIX_TARGET
@@ -2280,7 +2280,7 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		stats = c.dataStoreAccess.GetDataStore(networkCard).GetIPStats(ipV4AddrFamily)
 	}
 
-	available := stats.AvailableAddresses()
+	available := stats.AssignableAddresses()
 
 	// short is greater than 0 when we have fewer available IPs than the warm IP target
 	short = max(warmIPTarget-available, 0)
@@ -2304,7 +2304,7 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		// Over will have number of IPs more than needed but with PD we would have allocated in chunks of /28
 		// Say assigned = 1, warm ip target = 16, this will need 2 prefixes. But over will return 15.
 		// Hence we need to check if 'over' number of IPs are needed to maintain the warm targets
-		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+c.warmIPTarget, numIPsPerPrefix)
+		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+stats.CooldownIPs+c.warmIPTarget, numIPsPerPrefix)
 		prefixNeededForMinIP := datastore.DivCeil(c.minimumIPTarget, numIPsPerPrefix)
 
 		// over will be number of prefixes over than needed but could be spread across used prefixes,
@@ -2745,7 +2745,7 @@ func (c *IPAMContext) isDatastorePoolTooLow() map[int]Decisions {
 			continue
 		}
 
-		available := stats.AvailableAddresses()
+		available := stats.AssignableAddresses()
 		poolTooLow := available < totalIPs*warmTarget || (warmTarget == 0 && available == 0)
 		if poolTooLow {
 			log.Debugf("IP pool is too low for Network Card %d: available (%d) < ENI target (%d) * addrsPerENI (%d)", networkCard, available, warmTarget, totalIPs)
