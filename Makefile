@@ -89,7 +89,7 @@ VENDOR_OVERRIDE_FLAG = -mod=mod
 endif
 
 # LDFLAGS is the set of flags used when building golang executables.
-LDFLAGS = -X pkg/version/info.Version=$(VERSION) -X pkg/awsutils/awssession.version=$(VERSION)
+LDFLAGS = -X github.com/aws/amazon-vpc-cni-k8s/pkg/version.Version=$(VERSION) -X pkg/awsutils/awssession.version=$(VERSION) -X main.version=$(VERSION)
 # ALLPKGS is the set of packages provided in source.
 ALLPKGS = $(shell go list $(VENDOR_OVERRIDE_FLAG) ./... | grep -v cmd/packet-verifier)
 # BINS is the set of built command executables.
@@ -220,7 +220,7 @@ multi-arch-cni-init-build-push:
 # Run unit tests
 unit-test: export AWS_VPC_K8S_CNI_LOG_FILE=stdout
 unit-test:    ## Run unit tests
-	go test -v $(VENDOR_OVERRIDE_FLAG) -coverprofile=coverage.txt -covermode=atomic ./cmd/... ./pkg/...
+	go test -v $(VENDOR_OVERRIDE_FLAG) -coverprofile=coverage.txt -covermode=atomic ./cmd/... ./pkg/... ./utils/...
 	go test -v $(VENDOR_OVERRIDE_FLAG) ./test/integration/common/... ./test/framework/utils/...
 
 # Run unit tests with race detection (can only be run natively)
@@ -235,6 +235,7 @@ unit-test-race:     ## Run unit tests with race detection (can only be run nativ
 	go test -v -cover -race -timeout 10s  ./pkg/utils/...
 	go test -v -cover -race -timeout 10s  ./pkg/eniconfig/...
 	go test -v -cover -race -timeout 10s  ./pkg/ipamd/...
+	go test -v -cover -race -timeout 10s  ./utils/...
 
 ##@ Build and Run Unit Tests
 # Build the unit test driver container image.
