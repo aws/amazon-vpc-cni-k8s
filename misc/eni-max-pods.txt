@@ -40,12 +40,6 @@
 #
 # NOTE: For multi-card instance types (p5.48xlarge) the max limits is calculated only against the default network card at index (0).
 #
-a1.2xlarge 58
-a1.4xlarge 234
-a1.large 29
-a1.medium 8
-a1.metal 234
-a1.xlarge 58
 bmn-sf1.metal 737
 c1.medium 12
 c1.xlarge 58
@@ -397,11 +391,6 @@ f1.4xlarge 234
 f2.12xlarge 234
 f2.48xlarge 737
 f2.6xlarge 234
-g4ad.16xlarge 234
-g4ad.2xlarge 8
-g4ad.4xlarge 29
-g4ad.8xlarge 58
-g4ad.xlarge 8
 g4dn.12xlarge 234
 g4dn.16xlarge 58
 g4dn.2xlarge 29
@@ -449,6 +438,7 @@ g7.2xlarge 254
 g7.48xlarge 758
 g7.4xlarge 506
 g7.8xlarge 632
+g7.metal 758
 g7e.12xlarge 632
 g7e.24xlarge 632
 g7e.2xlarge 254
@@ -551,6 +541,26 @@ i8ge.large 29
 i8ge.metal-24xl 786
 i8ge.metal-48xl 590
 i8ge.xlarge 58
+i9g.12xlarge 350
+i9g.16xlarge 737
+i9g.24xlarge 737
+i9g.2xlarge 58
+i9g.48xlarge 590
+i9g.4xlarge 234
+i9g.8xlarge 234
+i9g.large 29
+i9g.metal-48xl 590
+i9g.xlarge 58
+i9ge.12xlarge 350
+i9ge.18xlarge 786
+i9ge.24xlarge 786
+i9ge.2xlarge 58
+i9ge.3xlarge 176
+i9ge.48xlarge 590
+i9ge.6xlarge 292
+i9ge.large 29
+i9ge.metal-48xl 590
+i9ge.xlarge 58
 im4gn.16xlarge 737
 im4gn.2xlarge 58
 im4gn.4xlarge 234
@@ -967,6 +977,7 @@ p5e.48xlarge 100
 p5en.48xlarge 198
 p6-b200.48xlarge 198
 p6-b300.48xlarge 198
+p7-rubin.48xlarge 394
 r3.2xlarge 58
 r3.4xlarge 234
 r3.8xlarge 234
@@ -1359,6 +1370,10 @@ t8i.medium 17
 t8i.micro 4
 t8i.nano 4
 t8i.small 11
+t9g.medium 17
+t9g.micro 4
+t9g.nano 4
+t9g.small 11
 trn1.2xlarge 58
 trn1.32xlarge 247
 trn1n.32xlarge 247
@@ -1451,6 +1466,24 @@ x8i.large 59
 x8i.metal-48xl 1514
 x8i.metal-96xl 1514
 x8i.xlarge 118
+x9g.12xlarge 590
+x9g.24xlarge 1514
+x9g.2xlarge 118
+x9g.48xlarge 1514
+x9g.4xlarge 394
+x9g.large 59
+x9g.medium 40
+x9g.metal-48xl 1514
+x9g.xlarge 118
+x9gd.12xlarge 590
+x9gd.24xlarge 1514
+x9gd.2xlarge 118
+x9gd.48xlarge 1514
+x9gd.4xlarge 394
+x9gd.large 59
+x9gd.medium 40
+x9gd.metal-48xl 1514
+x9gd.xlarge 118
 z1d.12xlarge 737
 z1d.2xlarge 58
 z1d.3xlarge 234
