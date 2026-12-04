@@ -5,7 +5,7 @@
 * Bump the Network Policy Agent to `v1.6.0` ([#4012](https://github.com/aws/amazon-vpc-cni-k8s/pull/4012), @zac-nixon)
 * Pack pod IPs into the fullest prefix so unused prefixes can be released ([#3923](https://github.com/aws/amazon-vpc-cni-k8s/pull/3923), @youwalther65)
 * Add `nodeAgent.enableTcpResetOnDeny` to the Helm chart ([#3993](https://github.com/aws/amazon-vpc-cni-k8s/pull/3993), @aaithal)
-* Add `nodeAgent.policyEventLogsScope` to the Helm chart ([#3996](https://github.com/aws/amazon-vpc-cni-k8s/pull/3996), @ishani-das)
+* Accept `deny-only` in the Helm chart's `nodeAgent.enablePolicyEventLogs` to log DENY policy decisions only ([#3996](https://github.com/aws/amazon-vpc-cni-k8s/pull/3996), [#4017](https://github.com/aws/amazon-vpc-cni-k8s/pull/4017), @ishani-das)
 * Publish the trunk ENI only after its link is configured ([#4000](https://github.com/aws/amazon-vpc-cni-k8s/pull/4000), @zac-nixon)
 * Delete pod network policy state on every CNI DEL teardown path ([#3988](https://github.com/aws/amazon-vpc-cni-k8s/pull/3988), @david-newlin)
 * Tolerate concurrent egress SNAT chain creation ([#3826](https://github.com/aws/amazon-vpc-cni-k8s/pull/3826), @Issacwww)
