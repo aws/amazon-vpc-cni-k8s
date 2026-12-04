@@ -21,9 +21,8 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// refusalTTL is how long a refusal stays usable. ipamd waits 2 minutes after an insufficient
-// addresses error before asking that subnet again, so this must outlast that wait to stay
-// fresh during a shortage.
+// refusalTTL is how long a refusal stays usable. Longer than the 2 minutes ipamd waits before
+// asking a refused subnet again, so a record stays fresh for as long as a shortage lasts.
 const refusalTTL = 150 * time.Second
 
 // The EC2 error codes that mean a subnet could not supply what was asked of it. Which one
@@ -39,21 +38,24 @@ type cardSubnet struct {
 	subnet string
 }
 
-// refusal is when a subnet was first and most recently refused for a card. firstSeen is kept
-// so a later warning about warm pool refills can read how long a subnet has been refusing.
+// refusal is when a subnet was first and most recently refused for a card.
 type refusal struct {
 	firstSeen time.Time
 	lastSeen  time.Time
 }
 
-// Refusals records, per network card, the subnets EC2 refused for lack of addresses or
-// prefixes when ipamd tried to grow that card. A card's record is cleared as soon as the card
-// obtains addresses, prefixes or an ENI, so it holds only refusals that are still blocking it.
-// It is safe for concurrent use.
+// Refusals records, per network card, the subnets EC2 refused when ipamd tried to grow that
+// card. A card's record is cleared once the card obtains addresses, prefixes or an ENI, so it
+// holds only refusals still blocking it. Safe for concurrent use.
+//
+// warningSubnets is a hand-off buffer for the capacity warning. It is flat, not per card: a
+// subnet being low is a property of the subnet, not of the card that asked. Cleared leaves it
+// alone, so a card growing into one subnet does not retract what another subnet said.
 type Refusals struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	perCard map[cardSubnet]refusal
+	mu             sync.Mutex
+	now            func() time.Time
+	perCard        map[cardSubnet]refusal
+	warningSubnets map[string]time.Time
 }
 
 // NewRefusals returns an empty Refusals, reading the clock through now. A nil now means
@@ -63,8 +65,9 @@ func NewRefusals(now func() time.Time) *Refusals {
 		now = time.Now
 	}
 	return &Refusals{
-		now:     now,
-		perCard: map[cardSubnet]refusal{},
+		now:            now,
+		perCard:        map[cardSubnet]refusal{},
+		warningSubnets: map[string]time.Time{},
 	}
 }
 
@@ -85,6 +88,40 @@ func (r *Refusals) RefusedCardIf(err error, card int, subnetID string) {
 	}
 	entry.lastSeen = at
 	r.perCard[key] = entry
+}
+
+// RefusedAddAsWarningIf notes a subnet EC2 refused, for the capacity warning. Must be called at
+// the refusal: createENI returns as soon as one subnet works and AllocENI then clears the card,
+// so a subnet refused on the way to a working ENI leaves no other trace. Does nothing unless err
+// is EC2 reporting a shortage.
+func (r *Refusals) RefusedAddAsWarningIf(err error, subnetID string) {
+	if r == nil || subnetID == "" || !isAddressShortage(err) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.warningSubnets[subnetID] = r.now()
+}
+
+// TakeWarnings returns the subnets refused since the last call and forgets them, so the registry
+// receives each refusal once and its own window decides how long it is reported. The TTL only
+// catches an entry nothing came back for.
+func (r *Refusals) TakeWarnings() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	taken := make([]string, 0, len(r.warningSubnets))
+	for subnet, at := range r.warningSubnets {
+		if now.Sub(at) <= refusalTTL {
+			taken = append(taken, subnet)
+		}
+		delete(r.warningSubnets, subnet)
+	}
+	return taken
 }
 
 // isAddressShortage reports whether err is EC2 refusing for lack of addresses or prefixes.
@@ -140,4 +177,5 @@ func (r *Refusals) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.perCard = map[cardSubnet]refusal{}
+	r.warningSubnets = map[string]time.Time{}
 }
