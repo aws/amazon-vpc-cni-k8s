@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	multiErr "github.com/hashicorp/go-multierror"
 	"github.com/pkg/errors"
@@ -86,12 +87,10 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 	}
 
 	failureResponse := rpc.AddNetworkReply{Success: false}
-	var deviceNumber, vlanID, trunkENILinkIndex, routeTableId int
+	var deviceNumber, vlanID, trunkENILinkIndex int
 	var ipv4Addr, ipv6Addr, branchENIMAC, podENISubnetGW string
 	var err error
 
-	var ipamKey datastore.IPAMKey
-	var ipamMetadata datastore.IPAMMetadata
 	var errors error
 	var resp rpc.AddNetworkReply
 
@@ -192,7 +191,6 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 		s.ipamContext.enableIPv6 && ipv6Addr == "" {
 
 		ipsRequired := defaultIpPerPodRequired
-		ipsAllocated := 0
 
 		if in.RequiresMultiNICAttachment {
 			if !s.ipamContext.enableMultiNICSupport {
@@ -209,46 +207,46 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 			return &failureResponse, nil
 		}
 
-		for _, ds := range s.ipamContext.dataStoreAccess.DataStores {
-			networkCard := ds.GetNetworkCard()
-			if ipsAllocated == ipsRequired {
-				break
+		ipamKey := datastore.IPAMKey{
+			ContainerID: in.ContainerID,
+			IfName:      in.IfName,
+			NetworkName: in.NetworkName,
+		}
+
+		ipamMetadata := datastore.IPAMMetadata{
+			K8SPodNamespace: in.K8S_POD_NAMESPACE,
+			K8SPodName:      in.K8S_POD_NAME,
+			InterfacesCount: ipsRequired,
+		}
+
+		waitStart := time.Now()
+		assigned, attempts, assignErr := s.ipamContext.dataStoreAccess.AssignPodIPAddressWithBoundedWait(ctx,
+			ipamKey, ipamMetadata, s.ipamContext.enableIPv4, s.ipamContext.enableIPv6, ipsRequired,
+			s.ipamContext.ipAssignmentWaitPeriod)
+
+		if attempts > 1 {
+			prometheusmetrics.AddIPWaitCnt.Inc()
+			log.Infof("Waited %v for a pod IP over %d attempts, assigned %d of %d",
+				time.Since(waitStart).Round(time.Millisecond), attempts, len(assigned), ipsRequired)
+		}
+
+		if assignErr != nil {
+			if assignErr == datastore.ErrNoAvailableIPInDataStore {
+				prometheusmetrics.NoAvailableIPAddrs.Inc()
+				log.Errorf("DataStore has no available IP/Prefix addresses")
 			}
-
-			ipamKey = datastore.IPAMKey{
-				ContainerID: in.ContainerID,
-				IfName:      in.IfName,
-				NetworkName: in.NetworkName,
+			errors = multiErr.Append(errors, assignErr)
+		} else {
+			for _, ip := range assigned {
+				log.Infof("Assigned IP from network card: %d -> IPv4: %s, IPv6: %s, device number: %d, ",
+					ip.NetworkCard, ip.IPv4Address, ip.IPv6Address, ip.DeviceNumber)
+				ipAddrs = append(ipAddrs, &rpc.IPAllocationMetadata{
+					IPv4Addr:     ip.IPv4Address,
+					IPv6Addr:     ip.IPv6Address,
+					DeviceNumber: int32(ip.DeviceNumber),
+					RouteTableId: int32(ip.RouteTableID),
+				})
 			}
-
-			ipamMetadata = datastore.IPAMMetadata{
-				K8SPodNamespace: in.K8S_POD_NAMESPACE,
-				K8SPodName:      in.K8S_POD_NAME,
-				InterfacesCount: ipsRequired,
-			}
-
-			ipv4Addr, ipv6Addr, deviceNumber, routeTableId, err = ds.AssignPodIPAddress(ipamKey, ipamMetadata, s.ipamContext.enableIPv4, s.ipamContext.enableIPv6)
-
-			if err != nil {
-				log.Warnf("Failed to assign IPs from network card %d: %v", networkCard, err)
-				// continue to look through other datastores till you are unable to find an IP address when ONLY 1 ip is required
-				// if the last datastore also return ErrNoAvailableIPInDataStore, return an error
-				if err == datastore.ErrNoAvailableIPInDataStore && ipsRequired == defaultIpPerPodRequired && networkCard != len(s.ipamContext.dataStoreAccess.DataStores)-1 {
-					continue
-				}
-				errors = multiErr.Append(errors, err)
-				break
-			}
-
-			log.Infof("Assigned IP from network card: %d -> IPv4: %s, IPv6: %s, device number: %d, ", networkCard, ipv4Addr, ipv6Addr, deviceNumber)
-			ipAddrs = append(ipAddrs, &rpc.IPAllocationMetadata{
-				IPv4Addr:     ipv4Addr,
-				IPv6Addr:     ipv6Addr,
-				DeviceNumber: int32(deviceNumber),
-				RouteTableId: int32(routeTableId),
-			})
-
-			ipsAllocated += 1
 		}
 	}
 

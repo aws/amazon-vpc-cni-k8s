@@ -94,6 +94,15 @@ For example, a m4.4xlarge node can have up to 8 ENIs, and each ENI can have up t
 
 For a detailed explanation, see [`WARM_ENI_TARGET`, `WARM_IP_TARGET` and `MINIMUM_IP_TARGET`](https://github.com/aws/amazon-vpc-cni-k8s/blob/master/docs/eni-and-ip-target.md).
 
+Pod networking is allocated on demand, so a pod can arrive before the warm pool
+has refilled. A CNI ADD request that finds no address in the IPAM datastore
+waits up to 10 seconds for one, retrying every 250 milliseconds, and fails if
+the period ends first. The period applies to each request, not to each network
+card: a request for one address waits 10 seconds at the most however many
+network cards the node manages. `awscni_add_ip_wait_count` counts the requests
+that waited, and subtracting `awscni_no_available_ip_addresses` from it gives the
+pod starts that found an empty datastore and still got an address.
+
 ## Privileged mode
 
 VPC CNI makes use of privileged mode (`privileged: true`) in the manifest for its `aws-vpc-cni-init` and `aws-eks-nodeagent` containers. `aws-vpc-cni-init` container requires elevated privilege to set the networking kernel parameters while `aws-eks-nodeagent` container requires these privileges for attaching BPF probes to enforce network policy

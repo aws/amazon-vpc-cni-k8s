@@ -180,6 +180,12 @@ var (
 			Help: "The number of pod IP assignments that fail due to no available IP addresses",
 		},
 	)
+	AddIPWaitCnt = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "awscni_add_ip_wait_count",
+			Help: "The number of pod IP assignments that waited for an address to become available in the datastore",
+		},
+	)
 	EniIPsInUse = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "awscni_assigned_ip_per_eni",
@@ -269,6 +275,7 @@ func PrometheusRegister() {
 	prometheus.MustRegister(TotalPrefixes)
 	prometheus.MustRegister(IpsPerCidr)
 	prometheus.MustRegister(NoAvailableIPAddrs)
+	prometheus.MustRegister(AddIPWaitCnt)
 	prometheus.MustRegister(EniIPsInUse)
 	prometheus.MustRegister(IpamdStartupDuration)
 	prometheus.MustRegister(IpamdNodeInitDuration)

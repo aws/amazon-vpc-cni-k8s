@@ -69,6 +69,10 @@ const (
 	// during reconciliation after being discovered on the EC2 instance metadata.
 	ipReconcileCooldown = 60 * time.Second
 
+	// defaultIPAssignmentWaitPeriod bounds how long one CNI ADD waits for a pod IP
+	// to become available in the datastore. It is not configurable.
+	defaultIPAssignmentWaitPeriod = 10 * time.Second
+
 	// hyperPodReservedENIs is the number of network card 0 slots used by the HyperPod-owned ENI at device index 0.
 	// That ENI lives in the service account, so it is filtered out of DescribeAllENIs and never counted as attached.
 	hyperPodReservedENIs = 1
@@ -256,6 +260,7 @@ type IPAMContext struct {
 	networkPolicyMode         string
 	enableMultiNICSupport     bool
 	withApiServer             bool
+	ipAssignmentWaitPeriod    time.Duration
 }
 
 type kubeletConfig struct {
@@ -446,6 +451,7 @@ func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPA
 	c.enableManageUntaggedMode = enableManageUntaggedMode()
 	c.enablePodIPAnnotation = EnablePodIPAnnotation()
 	c.enableMultiNICSupport = enableMultiNICSupport()
+	c.ipAssignmentWaitPeriod = defaultIPAssignmentWaitPeriod
 	c.networkPolicyMode, err = getNetworkPolicyMode()
 	if err != nil {
 		return nil, err
