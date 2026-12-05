@@ -1273,6 +1273,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 			return networkInterfaceID, nil
 		}
 		cache.refusals.RefusedCardIf(err, networkCard, eniCfgSubnet)
+		cache.refusals.RefusedAddAsWarningIf(err, eniCfgSubnet)
 	} else {
 		if cache.useSubnetDiscovery {
 			subnetResult, vpcErr := cache.GetVpcSubnets(ctx)
@@ -1294,6 +1295,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 					return networkInterfaceID, nil
 				}
 				cache.refusals.RefusedCardIf(err, networkCard, cache.subnetID)
+				cache.refusals.RefusedAddAsWarningIf(err, cache.subnetID)
 			} else {
 				validSubnetsFound := false
 				for _, subnet := range subnetResult {
@@ -1318,6 +1320,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 					}
 					// Noted per attempt, since only the last subnet's error is returned.
 					cache.refusals.RefusedCardIf(err, networkCard, *subnet.SubnetId)
+					cache.refusals.RefusedAddAsWarningIf(err, *subnet.SubnetId)
 				}
 
 				// If no valid subnets found, return appropriate error
@@ -1341,6 +1344,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 				return networkInterfaceID, nil
 			}
 			cache.refusals.RefusedCardIf(err, networkCard, cache.subnetID)
+			cache.refusals.RefusedAddAsWarningIf(err, cache.subnetID)
 		}
 	}
 	return "", errors.Wrap(err, "failed to create network interface")
