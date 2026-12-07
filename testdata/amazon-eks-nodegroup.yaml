@@ -22,7 +22,7 @@ Metadata:
           - NodeImageId
           - NodeVolumeSize
           - KeyName
-          - BootstrapArguments
+          - NodeUserData
           - DisableIMDSv1
       - Label:
           default: Worker Network Configuration
@@ -31,10 +31,9 @@ Metadata:
           - Subnets
 
 Parameters:
-  BootstrapArguments:
+  NodeUserData:
     Type: String
-    Default: ""
-    Description: "Arguments to pass to the bootstrap script. See files/bootstrap.sh in https://github.com/awslabs/amazon-eks-ami"
+    Description: "Node user data. For AL2023 AMIs this is a MIME document with a nodeadm NodeConfig, see https://awslabs.github.io/amazon-eks-ami/nodeadm/"
 
   ClusterControlPlaneSecurityGroup:
     Type: "AWS::EC2::SecurityGroup::Id"
@@ -247,15 +246,8 @@ Resources:
         KeyName: !Ref KeyName
         SecurityGroupIds:
         - !Ref NodeSecurityGroup
-        UserData: !Base64
-          "Fn::Sub": |
-            #!/bin/bash
-            set -o xtrace
-            /etc/eks/bootstrap.sh ${ClusterName} ${BootstrapArguments}
-            /opt/aws/bin/cfn-signal --exit-code $? \
-                     --stack  ${AWS::StackName} \
-                     --resource NodeGroup  \
-                     --region ${AWS::Region}
+        UserData:
+          "Fn::Base64": !Ref NodeUserData
         MetadataOptions:
           HttpPutResponseHopLimit : 2
           HttpEndpoint: enabled

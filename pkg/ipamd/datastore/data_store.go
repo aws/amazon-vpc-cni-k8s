@@ -1593,6 +1593,13 @@ func (ds *DataStore) GetENIInfos() *ENIInfos {
 	return &eniInfos
 }
 
+// GetIPCooldownPeriod returns the cooldown an address waits out after a pod releases it.
+func (ds *DataStore) GetIPCooldownPeriod() time.Duration {
+	ds.lock.Lock()
+	defer ds.lock.Unlock()
+	return ds.ipCooldownPeriod
+}
+
 // GetENIs provides the number of ENI in the datastore
 func (ds *DataStore) GetENIs() int {
 	ds.lock.Lock()
