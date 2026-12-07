@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -100,6 +101,38 @@ func TestEgressCNIPluginIPv6EgressTakesMTUEnvVar(t *testing.T) {
 	assert.Equal(t, "8000", plugins[1].(map[string]interface{})["mtu"])
 }
 
+func TestGenerateJSONNetworkPolicyMode(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		unset     bool
+		bandwidth string
+	}{
+		{name: "unset", unset: true, bandwidth: "false"},
+		{name: "standard", mode: "standard", bandwidth: "false"},
+		{name: "standard with chained plugin", mode: "standard", bandwidth: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envEnBandwidthPlugin, tc.bandwidth)
+			t.Setenv(envDisablePodV6, "false")
+			t.Setenv(envNetworkPolicyMode, tc.mode)
+			if tc.unset {
+				_ = os.Unsetenv(envNetworkPolicyMode)
+			}
+			out := t.TempDir() + "/10-aws.conflist"
+			assert.NoError(t, generateJSON(awsConflist, out, getPrimaryIPMock))
+
+			var jsonData map[string]interface{}
+			jsonFile, err := os.ReadFile(out)
+			assert.NoError(t, err)
+			assert.NoError(t, json.Unmarshal(jsonFile, &jsonData))
+			plugins, _ := jsonData["plugins"].([]interface{})
+			got, _ := plugins[0].(map[string]interface{})["networkPolicyMode"].(string)
+			assert.Equal(t, tc.mode, got)
+		})
+	}
+}
+
 func TestMTUValidation(t *testing.T) {
 	// By default, ENI MTU and pod MTU should be valid
 	assert.True(t, validateMTU(envEniMTU))
@@ -135,4 +168,36 @@ func TestMTUValidation(t *testing.T) {
 	_ = os.Setenv(envPodMTU, "1200")
 	assert.False(t, validateMTU(envEniMTU))
 	assert.False(t, validateMTU(envPodMTU))
+}
+
+// Env values with quotes or backslashes must be written as one JSON string.
+func TestGenerateJSONEscapesEnvValues(t *testing.T) {
+	value := `/var/log/a\"b\\c.log`
+	for _, tc := range []struct {
+		name, ipv6, env, field string
+		plugin                 int
+	}{
+		{"plugin log level", "false", envPluginLogLevel, "pluginLogLevel", 1},
+		{"plugin log file", "false", envPluginLogFile, "pluginLogFile", 0},
+		{"egress v6 log file", "false", envEgressV6PluginLogFile, "pluginLogFile", 1},
+		{"egress v4 log file", "true", envEgressV4PluginLogFile, "pluginLogFile", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envEnBandwidthPlugin, "false")
+			t.Setenv(envDisablePodV6, "false")
+			t.Setenv(envEnIPv6, tc.ipv6)
+			t.Setenv(tc.env, value)
+			out := t.TempDir() + "/10-aws.conflist"
+			require.NoError(t, generateJSON(awsConflist, out, getPrimaryIPMock))
+
+			raw, err := os.ReadFile(out)
+			require.NoError(t, err)
+			var conf struct {
+				Plugins []map[string]interface{} `json:"plugins"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &conf))
+			require.Len(t, conf.Plugins, 3)
+			assert.Equal(t, value, conf.Plugins[tc.plugin][tc.field])
+		})
+	}
 }

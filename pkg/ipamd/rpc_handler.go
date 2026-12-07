@@ -15,6 +15,7 @@ package ipamd
 
 import (
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"net"
 	"os"
@@ -39,6 +40,7 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/ipamd/datastore"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/networkutils"
 	"github.com/aws/amazon-vpc-cni-k8s/rpc"
+	"github.com/aws/amazon-vpc-cni-k8s/utils/eksinsight"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
 )
@@ -94,6 +96,8 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 	var ipamMetadata datastore.IPAMMetadata
 	var errors error
 	var resp rpc.AddNetworkReply
+	// starvedCards are the network cards that ran out of addresses for this pod.
+	var starvedCards []int
 
 	// This will be a list of IPs. For now it's just one
 	ipAddrs := []*rpc.IPAllocationMetadata{}
@@ -231,9 +235,12 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 
 			if err != nil {
 				log.Warnf("Failed to assign IPs from network card %d: %v", networkCard, err)
+				if stderrors.Is(err, datastore.ErrNoAvailableIPInDataStore) {
+					starvedCards = append(starvedCards, networkCard)
+				}
 				// continue to look through other datastores till you are unable to find an IP address when ONLY 1 ip is required
 				// if the last datastore also return ErrNoAvailableIPInDataStore, return an error
-				if err == datastore.ErrNoAvailableIPInDataStore && ipsRequired == defaultIpPerPodRequired && networkCard != len(s.ipamContext.dataStoreAccess.DataStores)-1 {
+				if stderrors.Is(err, datastore.ErrNoAvailableIPInDataStore) && ipsRequired == defaultIpPerPodRequired && networkCard != len(s.ipamContext.dataStoreAccess.DataStores)-1 {
 					continue
 				}
 				errors = multiErr.Append(errors, err)
@@ -254,6 +261,9 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 
 	if errors != nil {
 		log.Errorf("Returning failure response for AddNetwork: %v", errors)
+		// starvedCards is empty unless a card ran out of addresses, so this does nothing
+		// for a failure with any other cause.
+		s.recordPodIPAllocationFailure(starvedCards)
 	} else {
 		log.Infof("Address assigned from datastores:  %d", len(ipAddrs))
 		var pbVPCV4cidrs, pbVPCV6cidrs []string
@@ -394,7 +404,7 @@ func (s *server) DelNetwork(ctx context.Context, in *rpc.DelNetworkRequest) (*rp
 				}
 				if string(pod.ObjectMeta.UID) != in.K8S_POD_UID {
 					log.Errorf("Send DelNetworkReply: pod UID mismatch")
-					err = fmt.Errorf("pod UID mismatch: got %s, expected %s", in.K8S_POD_UID, pod.ObjectMeta.UID)
+					err = fmt.Errorf("%w: got %s, expected %s", datastore.ErrPodUIDMismatch, in.K8S_POD_UID, pod.ObjectMeta.UID)
 					return &rpc.DelNetworkReply{Success: false}, err
 				}
 				val, branch := pod.Annotations["vpc.amazonaws.com/pod-eni"]
@@ -551,4 +561,50 @@ func (c *IPAMContext) shutdownListener() {
 	log.Info("Received shutdown signal, setting 'terminating' to true")
 	// We received an interrupt signal, shut down.
 	c.setTerminating()
+}
+
+// recordPodIPAllocationFailure records the subnets to report as eks_insight after a failed
+// AddNetwork. starvedCards are the network cards that ran out of addresses for this pod. A
+// card's subnets are reported only while ipamd has no un-refused ENI left to grow on it, so
+// a failure with any other cause reports nothing.
+func (s *server) recordPodIPAllocationFailure(starvedCards []int) {
+	var report []string
+	for _, networkCard := range starvedCards {
+		ds := s.ipamContext.dataStoreAccess.GetDataStore(networkCard)
+		if ds == nil {
+			continue
+		}
+		// The subnets ipamd tried to grow this card into and was refused. A card with no
+		// evidence contributes nothing and does not silence the others.
+		refused := s.ipamContext.eksRefusals.Recent(networkCard)
+		if len(refused) == 0 || s.hasUnrefusedENIWithRoom(ds, refused) {
+			continue
+		}
+		report = append(report, refused...)
+	}
+	if len(report) == 0 {
+		return
+	}
+	s.ipamContext.eksInsights.Record(report, eksinsight.HoldDownFor(s.ipamContext.ipCooldown))
+}
+
+// hasUnrefusedENIWithRoom reports whether this card has an ENI that can take more addresses in
+// a subnet EC2 did not refuse, counting room the way the pool manager does. Such an ENI is an
+// alternative ipamd tops up instead of growing into a refused subnet. The primary ENI is
+// skipped under custom networking, where it does not serve pod addresses.
+func (s *server) hasUnrefusedENIWithRoom(ds *datastore.DataStore, refused []string) bool {
+	refusedSet := make(map[string]struct{}, len(refused))
+	for _, subnet := range refused {
+		refusedSet[subnet] = struct{}{}
+	}
+	maxPerENI := s.ipamContext.maxIPsPerENI
+	if s.ipamContext.enablePrefixDelegation {
+		maxPerENI = s.ipamContext.maxPrefixesPerENI
+	}
+	for _, eni := range ds.GetAllocatableENIs(maxPerENI, s.ipamContext.useCustomNetworking) {
+		if _, isRefused := refusedSet[eni.SubnetID]; !isRefused {
+			return true
+		}
+	}
+	return false
 }
