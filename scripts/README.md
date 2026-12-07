@@ -39,11 +39,12 @@ Note that some tests create clusters with ARM and AMDx86 node groups, so test ca
 The following steps cover how to manually run the performance tests:
 
 1. Copy `scripts/test/config/perf-cluster.yml` to wherever you are driving the test from.
-2. Get the AMI ID to use from `aws ssm get-parameter --name /aws/service/eks/optimized-ami/${EKS_CLUSTER_VERSION}/amazon-linux-2/recommended/image_id --region us-west-2 --query "Parameter.Value" --output text`
+2. Get the AMI ID to use from `aws ssm get-parameter --name /aws/service/eks/optimized-ami/${EKS_CLUSTER_VERSION}/amazon-linux-2023/x86_64/standard/recommended/image_id --region us-west-2 --query "Parameter.Value" --output text`
 3. Set the following values in the template:
     - Replace `CLUSTER_NAME_PLACEHOLDER` with a cluster name of your choice.
+    - Replace `K8S_VERSION_PLACEHOLDER` with the same `EKS_CLUSTER_VERSION` used for the AMI.
     - Replace `managedNodeGroups.ami` with the AMI value derived above for your EKS version of choice.
-    - Replace `max-pods` and `managedNodeGroups.instanceType` with your values of choice. 
+    - Replace `maxPods` and `managedNodeGroups.instanceType` with your values of choice. 
 4. Create the cluster with `eksctl create cluster -f $CLUSTER_CONFIG`, where `CLUSTER_CONFIG` is the template you modified above.
 5. Deploy the cluster autoscaler with: `kubectl create -f scripts/test/config/cluster-autoscaler-autodiscover.yml`
 6. Deploy the metrics server with: `kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`

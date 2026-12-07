@@ -14,8 +14,11 @@
 package utils
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"mime/multipart"
+	"net/textproto"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +33,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	autoscalingtypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	cloudformationtypes "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
+	ekstypes "github.com/aws/aws-sdk-go-v2/service/eks/types"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,7 +42,7 @@ import (
 const (
 	CreateNodeGroupCFNTemplate        = "/testdata/amazon-eks-nodegroup.yaml"
 	CreateManagedNodeGroupCFNTemplate = "/testdata/amazon-eks-managed-nodegroup.yaml"
-	NodeImageIdSSMParam               = "/aws/service/eks/optimized-ami/%s/amazon-linux-2/recommended/image_id"
+	NodeImageIdSSMParam               = "/aws/service/eks/optimized-ami/%s/amazon-linux-2023/x86_64/standard/recommended/image_id"
 	ManagedNodeGroupNameLabelKey      = "eks.amazonaws.com/nodegroup"
 )
 
@@ -57,9 +61,6 @@ type NodeGroupProperties struct {
 	InstanceType string
 	KeyPairName  string
 
-	// optional: specify container runtime
-	ContainerRuntime string
-
 	NodeImageId string
 }
 
@@ -68,6 +69,29 @@ type ClusterVPCConfig struct {
 	AvailZones         []string
 	PublicRouteTableID string
 	PrivateSubnetList  []string
+}
+
+type nodeConfig struct {
+	APIVersion string         `yaml:"apiVersion"`
+	Kind       string         `yaml:"kind"`
+	Spec       nodeConfigSpec `yaml:"spec"`
+}
+
+type nodeConfigSpec struct {
+	Cluster nodeConfigCluster `yaml:"cluster"`
+	Kubelet nodeConfigKubelet `yaml:"kubelet"`
+}
+
+type nodeConfigCluster struct {
+	Name                 string `yaml:"name"`
+	APIServerEndpoint    string `yaml:"apiServerEndpoint"`
+	CertificateAuthority string `yaml:"certificateAuthority"`
+	CIDR                 string `yaml:"cidr"`
+}
+
+type nodeConfigKubelet struct {
+	Config map[string]int `yaml:"config,omitempty"`
+	Flags  []string       `yaml:"flags,omitempty"`
 }
 
 type AWSAuthMapRole struct {
@@ -90,21 +114,28 @@ func CreateAndWaitTillSelfManagedNGReady(f *framework.Framework, properties Node
 		return fmt.Errorf("failed to describe cluster %s: %v", f.Options.ClusterName, err)
 	}
 
-	var bootstrapArgs = fmt.Sprintf("--apiserver-endpoint %s --b64-cluster-ca %s",
-		*describeClusterOutput.Cluster.Endpoint, *describeClusterOutput.Cluster.CertificateAuthority.Data)
-	var kubeletExtraArgs = fmt.Sprintf("--node-labels=%s=%s", properties.NgLabelKey, properties.NgLabelVal)
-
+	cluster := describeClusterOutput.Cluster
+	if cluster.CertificateAuthority == nil || serviceCIDR(cluster.KubernetesNetworkConfig) == "" {
+		return fmt.Errorf("cluster %s has no certificate authority or service CIDR for the node config", f.Options.ClusterName)
+	}
+	maxPods := 0
 	if properties.IsCustomNetworkingEnabled {
 		limit, _ := vpc.GetInstance(properties.InstanceType)
-		maxPods := (limit.ENILimit-1)*(limit.IPv4Limit-1) + 2
-
-		bootstrapArgs += " --use-max-pods false"
-		kubeletExtraArgs += fmt.Sprintf(" --max-pods=%d", maxPods)
+		maxPods = (limit.ENILimit-1)*(limit.IPv4Limit-1) + 2
+	}
+	userData, err := selfManagedNodeUserData(nodeConfigCluster{
+		Name:                 f.Options.ClusterName,
+		APIServerEndpoint:    aws.ToString(cluster.Endpoint),
+		CertificateAuthority: aws.ToString(cluster.CertificateAuthority.Data),
+		CIDR:                 serviceCIDR(cluster.KubernetesNetworkConfig),
+	}, fmt.Sprintf("--node-labels=%s=%s", properties.NgLabelKey, properties.NgLabelVal), maxPods)
+	if err != nil {
+		return err
 	}
 
-	containerRuntime := properties.ContainerRuntime
-	if containerRuntime != "" {
-		bootstrapArgs += fmt.Sprintf(" --container-runtime %s", containerRuntime)
+	nodeK8sVersion := f.Options.NgK8SVersion
+	if nodeK8sVersion == "" {
+		nodeK8sVersion = aws.ToString(cluster.Version)
 	}
 
 	asgSizeString := strconv.Itoa(properties.AsgSize)
@@ -132,7 +163,7 @@ func CreateAndWaitTillSelfManagedNGReady(f *framework.Framework, properties Node
 		},
 		{
 			ParameterKey:   aws.String("NodeImageIdSSMParam"),
-			ParameterValue: aws.String(fmt.Sprintf(NodeImageIdSSMParam, f.Options.NgK8SVersion)),
+			ParameterValue: aws.String(fmt.Sprintf(NodeImageIdSSMParam, nodeK8sVersion)),
 		},
 		{
 			ParameterKey:   aws.String("NodeAutoScalingGroupMinSize"),
@@ -151,8 +182,8 @@ func CreateAndWaitTillSelfManagedNGReady(f *framework.Framework, properties Node
 			ParameterValue: aws.String(properties.InstanceType),
 		},
 		{
-			ParameterKey:   aws.String("BootstrapArguments"),
-			ParameterValue: aws.String(fmt.Sprintf("%s --kubelet-extra-args '%s'", bootstrapArgs, kubeletExtraArgs)),
+			ParameterKey:   aws.String("NodeUserData"),
+			ParameterValue: aws.String(userData),
 		},
 		{
 			ParameterKey:   aws.String("KeyName"),
@@ -221,6 +252,49 @@ func CreateAndWaitTillSelfManagedNGReady(f *framework.Framework, properties Node
 	}
 
 	return nil
+}
+
+func serviceCIDR(cfg *ekstypes.KubernetesNetworkConfigResponse) string {
+	if cfg == nil {
+		return ""
+	}
+	if cfg.ServiceIpv6Cidr != nil {
+		return *cfg.ServiceIpv6Cidr
+	}
+	return aws.ToString(cfg.ServiceIpv4Cidr)
+}
+
+// maxPods of 0 keeps nodeadm's instance-type default.
+func selfManagedNodeUserData(cluster nodeConfigCluster, kubeletFlags string, maxPods int) (string, error) {
+	cfg := nodeConfig{
+		APIVersion: "node.eks.aws/v1alpha1",
+		Kind:       "NodeConfig",
+		Spec: nodeConfigSpec{
+			Cluster: cluster,
+			Kubelet: nodeConfigKubelet{Flags: []string{kubeletFlags}},
+		},
+	}
+	if maxPods > 0 {
+		cfg.Spec.Kubelet.Config = map[string]int{"maxPods": maxPods}
+	}
+	cfgYAML, err := yaml.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal NodeConfig: %v", err)
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/node.eks.aws"}})
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(cfgYAML); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=%q\r\n\r\n%s", mw.Boundary(), body.String()), nil
 }
 
 func DeleteAndWaitTillSelfManagedNGStackDeleted(f *framework.Framework, properties NodeGroupProperties) error {
