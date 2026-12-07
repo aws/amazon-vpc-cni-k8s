@@ -540,6 +540,11 @@ func (cache *EC2InstanceMetadataCache) InitHyperPodFromProviderID(ctx context.Co
 	cache.sagemakerMeta.isHyperPod = true
 	cache.sagemakerMeta.hyperPodClusterID = clusterID
 	cache.sagemakerMeta.hyperPodClusterName = fmt.Sprintf("arn:%s:sagemaker:%s:%s:cluster/%s", endpoint.PartitionID, cache.region, aws.ToString(out.Account), clusterID)
+	// Subnet discovery is not supported on HyperPod. The instance is owned by the HyperPod service
+	// account, so the IMDS AZ name can map to a different physical AZ in the customer account; the
+	// DescribeSubnets AZ filter then misses the node's subnet and ENI creation fails. HyperPod
+	// instance groups use a single subnet, so discovery has nothing to choose between anyway.
+	cache.useSubnetDiscovery = false
 	log.Infof("HyperPod node detected (cluster %s, node %s); delegating ENI attach to sagemaker:AttachClusterNodeNetworkInterface",
 		clusterID, cache.instanceID)
 	return nil

@@ -315,6 +315,10 @@ func (c *IPAMContext) initHyperPod(ctx context.Context, providerID string) error
 		log.Warnf("%s is not supported on HyperPod nodes, only network card %d will be managed", envEnableMultiNICSupport, DefaultNetworkCardIndex)
 		c.enableMultiNICSupport = false
 	}
+	if c.awsClient.IsHyperPod() && c.useSubnetDiscovery {
+		log.Warnf("%s is not supported on HyperPod nodes, ENIs will be created in the node's subnet", envSubnetDiscovery)
+		c.useSubnetDiscovery = false
+	}
 	return nil
 }
 
