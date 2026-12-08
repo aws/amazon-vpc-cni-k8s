@@ -42,6 +42,11 @@ jobs:
           go test -c -o "$RUNNER_TEMP/networkutils.test" ./pkg/networkutils
           sudo unshare -n env RUN_NFT_KERNEL_TESTS=1 \
             "$RUNNER_TEMP/networkutils.test" -test.run '^TestNftKernel' -test.v -test.timeout=2m
+      - name: egress-cni kernel tests
+        run: |
+          go test -c -o "$RUNNER_TEMP/egress-cni.test" ./cmd/egress-cni-plugin
+          sudo unshare -n env RUN_EGRESS_KERNEL_TESTS=1 \
+            "$RUNNER_TEMP/egress-cni.test" -test.run '^TestEgressKernel' -test.v -test.timeout=2m
       - name: Upload code coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # refs/tags/v7.1.1
         with:
