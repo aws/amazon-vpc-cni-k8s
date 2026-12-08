@@ -5248,3 +5248,106 @@ func TestUnfilledDemandIsNotRecordedWhereNothingConsumesIt(t *testing.T) {
 		})
 	}
 }
+
+func secondaryCardPrefixContext(m *testMocks) *IPAMContext {
+	return &IPAMContext{
+		awsClient:              m.awsutils,
+		networkClient:          m.network,
+		primaryIP:              make(map[string]string),
+		enableIPv4:             true,
+		enablePrefixDelegation: true,
+		dataStoreAccess: &datastore.DataStoreAccess{DataStores: []*datastore.DataStore{
+			datastore.NewDataStore(log, datastore.NullCheckpoint{}, true, defaultNetworkCard),
+			datastore.NewDataStore(log, datastore.NullCheckpoint{}, true, 1),
+		}},
+		maxIPsPerENI:      256,
+		maxPrefixesPerENI: 16,
+		maxENI:            4,
+		warmENITarget:     defaultWarmENITarget,
+		warmIPTarget:      noWarmIPTarget,
+		minimumIPTarget:   noMinimumIPTarget,
+		warmPrefixTarget:  defaultWarmPrefixTarget,
+		maxPods:           110,
+		numNetworkCards:   2,
+	}
+}
+
+func addPrefixesToCard(t *testing.T, c *IPAMContext, networkCard int, prefixes ...string) *datastore.DataStore {
+	t.Helper()
+	ds := c.dataStoreAccess.GetDataStore(networkCard)
+	eniID := fmt.Sprintf("eni-card-%d", networkCard)
+	assert.NoError(t, ds.AddENI(eniID, networkCard, networkCard == defaultNetworkCard, false, false,
+		networkutils.CalculateRouteTableId(networkCard, networkCard), ""))
+	for _, prefix := range prefixes {
+		_, cidr, err := net.ParseCIDR(prefix)
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore(eniID, *cidr, true))
+	}
+	return ds
+}
+
+func TestSecondaryCardReportsShortInPrefixesNotAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	cases := []struct {
+		waiting        int
+		wantShort      int
+		wantToAllocate int
+	}{
+		{waiting: 1, wantShort: 1, wantToAllocate: 1},
+		{waiting: 8, wantShort: 1, wantToAllocate: 1},
+		{waiting: 20, wantShort: 2, wantToAllocate: 2},
+		{waiting: 33, wantShort: 3, wantToAllocate: 3},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d waiting pods", tc.waiting), func(t *testing.T) {
+			c := secondaryCardPrefixContext(m)
+			waitingPods(c, 1, tc.waiting)
+
+			short, _, enabled := c.datastoreTargetState(nil, 1)
+			assert.True(t, enabled)
+			assert.Equal(t, tc.wantShort, short,
+				"getPrefixesNeeded reads this as a prefix count, so an address shortage returned raw allocates a /28 per waiting pod")
+			assert.Equal(t, tc.wantToAllocate, c.getPrefixesNeeded(1))
+		})
+	}
+}
+
+func TestSecondaryCardReportsOverInPrefixesNotAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	t.Run("one free prefix is the minimum, not surplus", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		addPrefixesToCard(t, c, 1, prefix01)
+
+		stats := c.dataStoreAccess.GetDataStore(1).GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 16, stats.TotalIPs)
+
+		_, over, enabled := c.datastoreTargetState(stats, 1)
+		assert.True(t, enabled)
+		assert.Equal(t, 0, over,
+			"a raw address surplus of 15 is read as 15 freeable prefixes, which releases the card's only prefix and leaves it below its minimum")
+		assert.False(t, c.isDatastorePoolTooHigh(stats, 1))
+	})
+
+	t.Run("one spare prefix beside a used one is one prefix over", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		ds := addPrefixesToCard(t, c, 1, prefix01, prefix02)
+		_, _, _, err := ds.AssignPodIPv4Address(
+			datastore.IPAMKey{NetworkName: "net0", ContainerID: "sandbox-1", IfName: "eth0"},
+			datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "pod-1"})
+		assert.NoError(t, err)
+
+		stats := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 32, stats.TotalIPs)
+		assert.Equal(t, 1, stats.AssignedIPs)
+
+		_, over, enabled := c.datastoreTargetState(stats, 1)
+		assert.True(t, enabled)
+		assert.Equal(t, 1, over, "one of the two prefixes is freeable and the other covers the warm target")
+		assert.True(t, c.isDatastorePoolTooHigh(stats, 1))
+	})
+}
