@@ -16,6 +16,7 @@ package ipamd
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"strconv"
@@ -2099,6 +2100,39 @@ func (c *IPAMContext) clearUnfilledDemand(podKey string) {
 	defer c.unfilledDemandLock.Unlock()
 	for _, waiting := range c.unfilledDemand {
 		delete(waiting, podKey)
+	}
+}
+
+// demandCardForPod picks the one network card that carries a single-address pod's demand. The card comes from a
+// hash of the pod key rather than a random pick, so every kubelet retry by the same pod lands on the same card
+// and counts as one unit of demand instead of one per card.
+func (c *IPAMContext) demandCardForPod(podKey string) int {
+	stores := c.dataStoreAccess.DataStores
+	if len(stores) <= 1 {
+		return DefaultNetworkCardIndex
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(podKey))
+	return stores[int(h.Sum32()%uint32(len(stores)))].GetNetworkCard()
+}
+
+// recordDemandForRefusedAdd records the demand of one pod whose ADD was refused for want of an address. A pod
+// needing a single address is one unit of demand on one card, since an address on any card serves it. A pod
+// needing an address on every card is demand on every card that has none, including any card this attempt was
+// already served from, because the retry arrives under a new sandbox and needs a fresh address everywhere.
+func (c *IPAMContext) recordDemandForRefusedAdd(podKey string, ipsRequired int) {
+	if ipsRequired <= defaultIpPerPodRequired {
+		c.recordUnfilledDemand(c.demandCardForPod(podKey), podKey)
+		return
+	}
+	addressFamily := ipV4AddrFamily
+	if c.enableIPv6 {
+		addressFamily = ipV6AddrFamily
+	}
+	for _, ds := range c.dataStoreAccess.DataStores {
+		if ds.GetIPStats(addressFamily).AssignableAddresses() == 0 {
+			c.recordUnfilledDemand(ds.GetNetworkCard(), podKey)
+		}
 	}
 }
 

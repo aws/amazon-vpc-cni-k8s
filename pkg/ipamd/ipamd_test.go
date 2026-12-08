@@ -5151,3 +5151,69 @@ func TestCoolingAddressIsNotSurplus(t *testing.T) {
 	assert.Len(t, ds.FindFreeableCidrs(primaryENIid), 1,
 		"only the genuinely idle address is a release candidate")
 }
+
+func multiCardDemandContext(m *testMocks, cards ...int) *IPAMContext {
+	var stores []*datastore.DataStore
+	for _, card := range cards {
+		stores = append(stores, datastore.NewDataStore(log, datastore.NullCheckpoint{}, false, card))
+	}
+	return &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: &datastore.DataStoreAccess{DataStores: stores},
+		enableIPv4:      true,
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   defaultWarmENITarget,
+		maxPods:         110,
+		numNetworkCards: len(cards),
+	}
+}
+
+func TestDemandCardForPodIsStableAcrossRetries(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	first := c.demandCardForPod("default/pod-a")
+	for i := 0; i < 100; i++ {
+		assert.Equal(t, first, c.demandCardForPod("default/pod-a"),
+			"every retry by one pod must pick the same card, or one pod becomes several units of demand")
+	}
+}
+
+func TestDemandCardForPodSpreadsOverEveryCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	picked := map[int]int{}
+	for i := 0; i < 400; i++ {
+		picked[c.demandCardForPod(fmt.Sprintf("default/pod-%d", i))]++
+	}
+	assert.Len(t, picked, 4, "demand from distinct pods must reach every card, not pile onto one")
+}
+
+func TestDemandCardForPodReturnsAManagedCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 2, 3)
+	picked := map[int]int{}
+	for i := 0; i < 400; i++ {
+		card := c.demandCardForPod(fmt.Sprintf("default/pod-%d", i))
+		assert.Contains(t, []int{0, 2, 3}, card,
+			"card indices are not contiguous when a card is unmanaged, so the hash indexes the data store list")
+		picked[card]++
+	}
+	assert.Len(t, picked, 3)
+}
+
+func TestDemandCardForPodIsCardZeroOnASingleCardNode(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0)
+	assert.Equal(t, defaultNetworkCard, c.demandCardForPod("default/pod-a"))
+}
