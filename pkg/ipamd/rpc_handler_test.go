@@ -15,6 +15,7 @@ package ipamd
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -985,4 +986,211 @@ func TestServer_DelNetwork_PodNotFound(t *testing.T) {
 	// The fix in GetPod() returns raw Kubernetes errors so k8serror.IsNotFound() works correctly.
 	assert.NoError(t, err)
 	assert.True(t, resp.Success, "DelNetwork should return success when pod is not found")
+}
+
+func TestAddNetworkRecordsAndClearsUnfilledDemand(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	mockContext := &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: testDatastore(),
+		enableIPv4:      true,
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   1,
+		warmIPTarget:    noWarmIPTarget,
+		maxPods:         110,
+		numNetworkCards: 1,
+	}
+	ds := mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	require.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+
+	m.awsutils.EXPECT().GetVPCIPv4CIDRs().Return([]string{}, nil).AnyTimes()
+	m.network.EXPECT().UseExternalSNAT().Return(true).AnyTimes()
+
+	rpcServer := server{version: "1.2.3", ipamContext: mockContext}
+	req := func(containerID string) *pb.AddNetworkRequest {
+		return &pb.AddNetworkRequest{
+			ClientVersion:     "1.2.3",
+			Netns:             "netns",
+			NetworkName:       "net0",
+			ContainerID:       containerID,
+			IfName:            "eth0",
+			K8S_POD_NAME:      "pod-a",
+			K8S_POD_NAMESPACE: "default",
+		}
+	}
+
+	for i := 0; i < 4; i++ {
+		resp, err := rpcServer.AddNetwork(context.TODO(), req(fmt.Sprintf("sandbox-%d", i)))
+		assert.NoError(t, err)
+		assert.False(t, resp.Success, "there is no address in the data store, so the ADD fails")
+	}
+	assert.Equal(t, 1, mockContext.unfilledDemandCount(defaultNetworkCard),
+		"four sandbox attempts by one pod are one unit of demand")
+
+	require.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, net.IPNet{IP: net.ParseIP(ipaddr01), Mask: net.IPv4Mask(255, 255, 255, 255)}, false))
+	resp, err := rpcServer.AddNetwork(context.TODO(), req("sandbox-4"))
+	assert.NoError(t, err)
+	assert.True(t, resp.Success)
+	assert.Equal(t, 0, mockContext.unfilledDemandCount(defaultNetworkCard),
+		"the pod has its address, so it is no longer demand")
+}
+
+func TestAddNetworkRecordsDemandPerPod(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	mockContext := &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: testDatastore(),
+		enableIPv4:      true,
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   1,
+		warmIPTarget:    noWarmIPTarget,
+		maxPods:         110,
+		numNetworkCards: 1,
+	}
+	ds := mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	require.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+
+	m.awsutils.EXPECT().GetVPCIPv4CIDRs().Return([]string{}, nil).AnyTimes()
+	m.network.EXPECT().UseExternalSNAT().Return(true).AnyTimes()
+
+	rpcServer := server{version: "1.2.3", ipamContext: mockContext}
+	for i := 0; i < 7; i++ {
+		resp, err := rpcServer.AddNetwork(context.TODO(), &pb.AddNetworkRequest{
+			ClientVersion:     "1.2.3",
+			Netns:             "netns",
+			NetworkName:       "net0",
+			ContainerID:       fmt.Sprintf("sandbox-%d", i),
+			IfName:            "eth0",
+			K8S_POD_NAME:      fmt.Sprintf("pod-%d", i),
+			K8S_POD_NAMESPACE: "default",
+		})
+		assert.NoError(t, err)
+		assert.False(t, resp.Success)
+	}
+
+	assert.Equal(t, 7, mockContext.unfilledDemandCount(defaultNetworkCard),
+		"seven distinct pods are seven units of demand")
+}
+
+func multiCardAddNetworkContext(m *testMocks, cards int) *IPAMContext {
+	var dsList []*datastore.DataStore
+	for i := 0; i < cards; i++ {
+		dsList = append(dsList, datastore.NewDataStore(log, datastore.NullCheckpoint{}, false, i))
+	}
+	return &IPAMContext{
+		awsClient:             m.awsutils,
+		networkClient:         m.network,
+		primaryIP:             make(map[string]string),
+		dataStoreAccess:       &datastore.DataStoreAccess{DataStores: dsList},
+		enableIPv4:            true,
+		enableMultiNICSupport: true,
+		maxIPsPerENI:          14,
+		maxENI:                4,
+		warmENITarget:         1,
+		warmIPTarget:          noWarmIPTarget,
+		maxPods:               110,
+		numNetworkCards:       cards,
+	}
+}
+
+func addCardAddresses(t *testing.T, c *IPAMContext, card int, addrs ...string) {
+	t.Helper()
+	ds := c.dataStoreAccess.GetDataStore(card)
+	eniID := fmt.Sprintf("eni-card-%d", card)
+	require.NoError(t, ds.AddENI(eniID, card, card == defaultNetworkCard, false, false,
+		networkutils.CalculateRouteTableId(card, card), ""))
+	for _, addr := range addrs {
+		require.NoError(t, ds.AddIPv4CidrToStore(eniID,
+			net.IPNet{IP: net.ParseIP(addr), Mask: net.IPv4Mask(255, 255, 255, 255)}, false))
+	}
+}
+
+func demandByCard(c *IPAMContext, cards int) map[int]int {
+	byCard := map[int]int{}
+	for card := 0; card < cards; card++ {
+		if n := len(c.unfilledDemand[card]); n > 0 {
+			byCard[card] = n
+		}
+	}
+	return byCard
+}
+
+func refusedAdd(t *testing.T, c *IPAMContext, podName string, multiNIC bool) {
+	t.Helper()
+	rpcServer := server{version: "1.2.3", ipamContext: c}
+	resp, err := rpcServer.AddNetwork(context.TODO(), &pb.AddNetworkRequest{
+		ClientVersion:              "1.2.3",
+		Netns:                      "netns",
+		NetworkName:                "net0",
+		ContainerID:                "sandbox-0",
+		IfName:                     "eth0",
+		K8S_POD_NAME:               podName,
+		K8S_POD_NAMESPACE:          "default",
+		RequiresMultiNICAttachment: multiNIC,
+	})
+	assert.NoError(t, err)
+	assert.False(t, resp.Success, "the ADD must fail, or there is no demand to record")
+}
+
+func TestAddNetworkRecordsSingleNICDemandOnOneCardOnly(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardAddNetworkContext(m, 3)
+	for card := 0; card < 3; card++ {
+		addCardAddresses(t, c, card)
+	}
+	m.awsutils.EXPECT().GetVPCIPv4CIDRs().Return([]string{}, nil).AnyTimes()
+	m.network.EXPECT().UseExternalSNAT().Return(true).AnyTimes()
+
+	refusedAdd(t, c, "pod-c", false)
+
+	hashed := c.demandCardForPod("default/pod-c")
+	assert.NotEqual(t, defaultNetworkCard, hashed, "pick a pod name off card 0, or the placement assertion proves nothing")
+	assert.Equal(t, map[int]int{hashed: 1}, demandByCard(c, 3),
+		"one address on any card serves this pod, so recording it on all three grows three pools and wastes two allocations, a /28 each under prefix delegation")
+}
+
+func TestAddNetworkRecordsMultiNICDemandOnEveryShortCardInOnePass(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardAddNetworkContext(m, 3)
+	addCardAddresses(t, c, 0, ipaddr01)
+	addCardAddresses(t, c, 1)
+	addCardAddresses(t, c, 2)
+	m.awsutils.EXPECT().GetVPCIPv4CIDRs().Return([]string{}, nil).AnyTimes()
+	m.network.EXPECT().UseExternalSNAT().Return(true).AnyTimes()
+
+	refusedAdd(t, c, "multi", true)
+
+	assert.Equal(t, map[int]int{0: 1, 1: 1, 2: 1}, demandByCard(c, 3),
+		"the walk stops at the first card that refuses, so cards 0 and 2 would only be discovered on later retries; card 0 is short too, since it gave its last address to an attempt whose retry arrives under a new sandbox")
+}
+
+func TestAddNetworkRecordsNoMultiNICDemandOnACardWithASpareAddress(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardAddNetworkContext(m, 3)
+	addCardAddresses(t, c, 0, ipaddr01)
+	addCardAddresses(t, c, 1)
+	addCardAddresses(t, c, 2, ipaddr02)
+	m.awsutils.EXPECT().GetVPCIPv4CIDRs().Return([]string{}, nil).AnyTimes()
+	m.network.EXPECT().UseExternalSNAT().Return(true).AnyTimes()
+
+	refusedAdd(t, c, "multi", true)
+
+	assert.Equal(t, map[int]int{0: 1, 1: 1}, demandByCard(c, 3),
+		"card 2 can serve the retry without growing, so it is not short and must not be recorded")
 }

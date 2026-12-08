@@ -16,6 +16,7 @@ package ipamd
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"os"
 	"strconv"
@@ -69,6 +70,9 @@ const (
 	// ipReconcileCooldown is the amount of time that an IP address must wait until it can be added to the data store
 	// during reconciliation after being discovered on the EC2 instance metadata.
 	ipReconcileCooldown = 60 * time.Second
+
+	// unfilledDemandTTL is how long a pod counts as waiting for an address after its most recent failed ADD.
+	unfilledDemandTTL = 30 * time.Second
 
 	// hyperPodReservedENIs is the number of network card 0 slots used by the HyperPod-owned ENI at device index 0.
 	// That ENI lives in the service account, so it is filtered out of DescribeAllENIs and never counted as attached.
@@ -239,6 +243,8 @@ type IPAMContext struct {
 	warmIPTarget         int
 	minimumIPTarget      int
 	warmPrefixTarget     int
+	unfilledDemand       map[int]map[string]time.Time
+	unfilledDemandLock   sync.Mutex
 	primaryIP            map[string]string // primaryIP is a map from ENI ID to primary IP of that ENI
 	lastNodeIPPoolAction time.Time
 	lastDecreaseIPPool   time.Time
@@ -910,6 +916,7 @@ func (c *IPAMContext) tryFreeENI(ctx context.Context, networkCard int) {
 		warmIPTarget = DefaultWarmIPTarget
 		minimumIPTarget = DefaultMinimumIPTarget
 	}
+	warmIPTarget = c.demandSizedWarmIPTarget(warmIPTarget, networkCard)
 
 	eni := c.dataStoreAccess.GetDataStore(networkCard).RemoveUnusedENIFromStore(warmIPTarget, minimumIPTarget, c.warmPrefixTarget)
 	if eni == "" {
@@ -1608,7 +1615,7 @@ func (c *IPAMContext) shouldRemoveExtraENIs(stats *datastore.DataStoreStats, net
 		return true
 	}
 
-	available := stats.AvailableAddresses()
+	available := stats.AssignableAddresses()
 	var shouldRemoveExtra bool
 
 	// We need the +1 to make sure we are not going below the WARM_ENI_TARGET/WARM_PREFIX_TARGET
@@ -1635,7 +1642,7 @@ func (c *IPAMContext) computeExtraPrefixesOverWarmTarget(networkCard int) int {
 		return 0
 	}
 
-	freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+	freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 	over := max(freePrefixes-c.warmPrefixTarget, 0)
 
 	stats := c.dataStoreAccess.GetDataStore(networkCard).GetIPStats(ipV4AddrFamily)
@@ -2059,6 +2066,106 @@ func (c *IPAMContext) warmIPTargetsDefined() bool {
 	return c.warmIPTarget != noWarmIPTarget || c.minimumIPTarget != noMinimumIPTarget
 }
 
+// unfilledDemandKey identifies the pod behind a failed ADD, falling back to the sandbox when the pod is unnamed.
+func unfilledDemandKey(namespace, name, containerID string) string {
+	if name == "" {
+		return containerID
+	}
+	return namespace + "/" + name
+}
+
+// recordUnfilledDemand notes that a pod asked for an address on this network card and the data store had none.
+// It is a no-op in IPv6 mode and when ENI provisioning is disabled, where no pool growth reads the record and
+// nothing prunes it.
+func (c *IPAMContext) recordUnfilledDemand(networkCard int, podKey string) {
+	if podKey == "" || c.enableIPv6 || c.disableENIProvisioning {
+		return
+	}
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	if c.unfilledDemand == nil {
+		c.unfilledDemand = make(map[int]map[string]time.Time)
+	}
+	if c.unfilledDemand[networkCard] == nil {
+		c.unfilledDemand[networkCard] = make(map[string]time.Time)
+	}
+	c.unfilledDemand[networkCard][podKey] = time.Now()
+	log.Debugf("Pod %s has no address on network card %d, %d pods now waiting", podKey, networkCard, len(c.unfilledDemand[networkCard]))
+}
+
+// clearUnfilledDemand drops a pod from the waiting set on every network card.
+func (c *IPAMContext) clearUnfilledDemand(podKey string) {
+	if podKey == "" {
+		return
+	}
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	for _, waiting := range c.unfilledDemand {
+		delete(waiting, podKey)
+	}
+}
+
+// demandCardForPod picks the one network card that carries a single-address pod's demand. The card comes from a
+// hash of the pod key rather than a random pick, so every kubelet retry by the same pod lands on the same card
+// and counts as one unit of demand instead of one per card.
+func (c *IPAMContext) demandCardForPod(podKey string) int {
+	stores := c.dataStoreAccess.DataStores
+	if len(stores) <= 1 {
+		return DefaultNetworkCardIndex
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(podKey))
+	return stores[int(h.Sum32()%uint32(len(stores)))].GetNetworkCard()
+}
+
+// recordDemandForRefusedAdd records the demand of one pod whose ADD was refused for want of an address. A pod
+// needing a single address is one unit of demand on one card, since an address on any card serves it. A pod
+// needing an address on every card is demand on every card that has none, including any card this attempt was
+// already served from, because the retry arrives under a new sandbox and needs a fresh address everywhere.
+func (c *IPAMContext) recordDemandForRefusedAdd(podKey string, ipsRequired int) {
+	if ipsRequired <= defaultIpPerPodRequired {
+		c.recordUnfilledDemand(c.demandCardForPod(podKey), podKey)
+		return
+	}
+	addressFamily := ipV4AddrFamily
+	if c.enableIPv6 {
+		addressFamily = ipV6AddrFamily
+	}
+	for _, ds := range c.dataStoreAccess.DataStores {
+		if ds.GetIPStats(addressFamily).AssignableAddresses() == 0 {
+			c.recordUnfilledDemand(ds.GetNetworkCard(), podKey)
+		}
+	}
+}
+
+// demandSizedWarmIPTarget raises the warm IP target to the number of pods waiting for an address, so a pod that
+// was refused an address is not left waiting for a cooldown to expire.
+func (c *IPAMContext) demandSizedWarmIPTarget(warmIPTarget, networkCard int) int {
+	return max(warmIPTarget, c.unfilledDemandCount(networkCard))
+}
+
+// addressesForGrowth returns the address count to size growth against: every free address while no pod
+// is waiting, and only the assignable ones once an ADD has been refused for want of an address.
+func addressesForGrowth(stats *datastore.DataStoreStats, demand int) int {
+	if demand > 0 {
+		return stats.AssignableAddresses()
+	}
+	return stats.AvailableAddresses()
+}
+
+// unfilledDemandCount returns the number of distinct pods still waiting for an address on this network card.
+func (c *IPAMContext) unfilledDemandCount(networkCard int) int {
+	c.unfilledDemandLock.Lock()
+	defer c.unfilledDemandLock.Unlock()
+	waiting := c.unfilledDemand[networkCard]
+	for podKey, lastSeen := range waiting {
+		if time.Since(lastSeen) > unfilledDemandTTL {
+			delete(waiting, podKey)
+		}
+	}
+	return len(waiting)
+}
+
 // max pods from instance type mapping file
 type instanceTypeMaxPodsMapping map[string]int64
 
@@ -2304,12 +2411,15 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		return 0, 0, false
 	}
 
+	demand := c.unfilledDemandCount(networkCard)
+	warmIPTarget = max(warmIPTarget, demand)
+
 	// Calculating DataStore stats can be expensive, so allow the caller to optionally pass stats it already calculated
 	if stats == nil {
 		stats = c.dataStoreAccess.GetDataStore(networkCard).GetIPStats(ipV4AddrFamily)
 	}
 
-	available := stats.AvailableAddresses()
+	available := addressesForGrowth(stats, demand)
 
 	// short is greater than 0 when we have fewer available IPs than the warm IP target
 	short = max(warmIPTarget-available, 0)
@@ -2317,13 +2427,13 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 	// short is greater than the warm IP target alone when we have fewer total IPs than the minimum target
 	short = max(short, minimumIPTarget-stats.TotalIPs)
 
-	// over is the number of available IPs we have beyond the warm IP target
-	over = max(available-warmIPTarget, 0)
+	// over is the number of assignable IPs we have beyond the warm IP target
+	over = max(stats.AssignableAddresses()-warmIPTarget, 0)
 
 	// over is less than the warm IP target alone if it would imply reducing total IPs below the minimum target
 	over = max(min(over, stats.TotalIPs-minimumIPTarget), 0)
 
-	if networkCard == DefaultNetworkCardIndex && c.enablePrefixDelegation {
+	if c.enablePrefixDelegation {
 		// short : number of IPs short to reach warm targets
 		// over : number of IPs over the warm targets
 		_, numIPsPerPrefix, _ := datastore.GetPrefixDelegationDefaults()
@@ -2333,13 +2443,13 @@ func (c *IPAMContext) datastoreTargetState(stats *datastore.DataStoreStats, netw
 		// Over will have number of IPs more than needed but with PD we would have allocated in chunks of /28
 		// Say assigned = 1, warm ip target = 16, this will need 2 prefixes. But over will return 15.
 		// Hence we need to check if 'over' number of IPs are needed to maintain the warm targets
-		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+c.warmIPTarget, numIPsPerPrefix)
-		prefixNeededForMinIP := datastore.DivCeil(c.minimumIPTarget, numIPsPerPrefix)
+		prefixNeededForWarmIP := datastore.DivCeil(stats.AssignedIPs+stats.CooldownIPs+warmIPTarget, numIPsPerPrefix)
+		prefixNeededForMinIP := datastore.DivCeil(minimumIPTarget, numIPsPerPrefix)
 
 		// over will be number of prefixes over than needed but could be spread across used prefixes,
 		// say, after couple of pod churns, 3 prefixes are allocated with 1 IP each assigned and warm ip target is 15
 		// (J : is this needed? since we have to walk thru the loop of prefixes)
-		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 		overPrefix := max(min(freePrefixes, stats.TotalPrefixes-prefixNeededForWarmIP), 0)
 		overPrefix = max(min(overPrefix, stats.TotalPrefixes-prefixNeededForMinIP), 0)
 		return shortPrefix, overPrefix, true
@@ -2774,7 +2884,7 @@ func (c *IPAMContext) isDatastorePoolTooLow() map[int]Decisions {
 			continue
 		}
 
-		available := stats.AvailableAddresses()
+		available := addressesForGrowth(stats, c.unfilledDemandCount(networkCard))
 		poolTooLow := available < totalIPs*warmTarget || (warmTarget == 0 && available == 0)
 		if poolTooLow {
 			log.Debugf("IP pool is too low for Network Card %d: available (%d) < ENI target (%d) * addrsPerENI (%d)", networkCard, available, warmTarget, totalIPs)
@@ -2794,7 +2904,7 @@ func (c *IPAMContext) isDatastorePoolTooHigh(stats *datastore.DataStoreStats, ne
 
 	// For the existing ENIs check if we can cleanup prefixes
 	if c.warmPrefixTargetDefined() {
-		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreePrefixes()
+		freePrefixes := c.dataStoreAccess.GetDataStore(networkCard).GetFreeablePrefixes()
 		poolTooHigh := freePrefixes > c.warmPrefixTarget
 		if poolTooHigh {
 			log.Debugf("Prefix pool is high so might be able to deallocate - free prefixes: %d, warm prefix target: %d from NetworkCard %d", freePrefixes, c.warmPrefixTarget, networkCard)

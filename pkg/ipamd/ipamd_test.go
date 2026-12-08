@@ -4673,3 +4673,681 @@ func TestInitHyperPodDisablesMultiNIC(t *testing.T) {
 	assert.False(t, c.enableMultiNICSupport)
 	assert.Equal(t, []bool{false, true, true}, c.markUnmanagedNetworkCards(efaOnly, enisByCard))
 }
+
+func unfilledDemandContext(t *testing.T, m *testMocks) *IPAMContext {
+	t.Helper()
+	c := &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: testDatastore(),
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   defaultWarmENITarget,
+		maxPods:         110,
+		numNetworkCards: 1,
+	}
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+	return c
+}
+
+func TestUnfilledDemandIsKeyedOnThePodNotTheSandbox(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	for i := 0; i < 50; i++ {
+		c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("default", "pod-a", fmt.Sprintf("sandbox-%d", i)))
+	}
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard),
+		"kubelet retries with a fresh sandbox, so repeated attempts by one pod are one unit of demand")
+
+	c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("other", "pod-a", "sandbox-x"))
+	assert.Equal(t, 2, c.unfilledDemandCount(defaultNetworkCard), "the namespace is part of the identity")
+
+	c.recordUnfilledDemand(defaultNetworkCard, unfilledDemandKey("", "", "sandbox-y"))
+	assert.Equal(t, 3, c.unfilledDemandCount(defaultNetworkCard), "an unnamed pod falls back to the sandbox")
+}
+
+func TestUnfilledDemandExpires(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	c.recordUnfilledDemand(defaultNetworkCard, "default/stale")
+	c.recordUnfilledDemand(defaultNetworkCard, "default/fresh")
+	c.unfilledDemand[defaultNetworkCard]["default/stale"] = time.Now().Add(-unfilledDemandTTL - time.Second)
+
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard),
+		"a pod that stopped retrying stops counting, so a deleted pending pod cannot pin the pool open")
+}
+
+func TestUnfilledDemandIsPerNetworkCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := unfilledDemandContext(t, m)
+	c.recordUnfilledDemand(defaultNetworkCard, "default/pod-a")
+	c.recordUnfilledDemand(1, "default/pod-a")
+	assert.Equal(t, 1, c.unfilledDemandCount(defaultNetworkCard))
+	assert.Equal(t, 1, c.unfilledDemandCount(1))
+
+	c.clearUnfilledDemand("default/pod-a")
+	assert.Equal(t, 0, c.unfilledDemandCount(defaultNetworkCard))
+	assert.Equal(t, 0, c.unfilledDemandCount(1), "a pod served by one card is no longer demand on any card")
+}
+
+func waitingPods(c *IPAMContext, networkCard int, n int) {
+	for i := 0; i < n; i++ {
+		c.recordUnfilledDemand(networkCard, fmt.Sprintf("default/pod-%d", i))
+	}
+}
+
+func demandContext(m *testMocks, pd bool, wit int, mit int) *IPAMContext {
+	c := &IPAMContext{
+		awsClient:              m.awsutils,
+		networkClient:          m.network,
+		primaryIP:              make(map[string]string),
+		enablePrefixDelegation: pd,
+		maxIPsPerENI:           14,
+		maxPrefixesPerENI:      1,
+		maxENI:                 4,
+		warmENITarget:          defaultWarmENITarget,
+		warmIPTarget:           wit,
+		minimumIPTarget:        mit,
+		warmPrefixTarget:       defaultWarmPrefixTarget,
+		maxPods:                110,
+		numNetworkCards:        1,
+	}
+	if pd {
+		c.dataStoreAccess = testDatastorewithPrefix()
+		c.maxIPsPerENI = 16
+	} else {
+		c.dataStoreAccess = testDatastore()
+	}
+	return c
+}
+
+func coolingAddresses(t *testing.T, c *IPAMContext, n int) *datastore.DataStore {
+	t.Helper()
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+	for i := 1; i <= n; i++ {
+		assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, net.IPNet{
+			IP: net.ParseIP(fmt.Sprintf("10.40.0.%d", i)), Mask: net.CIDRMask(32, 32),
+		}, false))
+	}
+	for i := 1; i <= n; i++ {
+		key := datastore.IPAMKey{NetworkName: "net0", ContainerID: fmt.Sprintf("cool-%d", i), IfName: "eth0"}
+		_, _, _, err := ds.AssignPodIPv4Address(key, datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: fmt.Sprintf("gone-%d", i)})
+		assert.NoError(t, err)
+		_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+		assert.NoError(t, err)
+	}
+	return ds
+}
+
+func TestUnfilledDemandRaisesShortInEveryWarmTargetConfiguration(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	cases := []struct {
+		name             string
+		prefixDelegation bool
+		warmIPTarget     int
+		minimumIPTarget  int
+		demand           int
+		wantShort        int
+		wantEnabled      bool
+	}{
+		{"a warm target below the demand is raised to the demand", false, 2, 0, 4, 4, true},
+		{"a warm target above the demand is left alone", false, 9, 0, 4, 9, true},
+		{"a minimum only configuration is raised to the demand", false, 0, 3, 4, 4, true},
+		{"rank 1 stays inactive when no IP target is set", false, 0, 0, 4, 0, false},
+		{"a warm target of sixteen in prefix mode still pulls one prefix", true, 16, 0, 4, 1, true},
+		{"a warm target of thirty two in prefix mode pulls two prefixes", true, 32, 0, 4, 2, true},
+		{"zero demand leaves a configuration at its stock shortfall", false, 2, 0, 0, 2, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := demandContext(m, tc.prefixDelegation, tc.warmIPTarget, tc.minimumIPTarget)
+			waitingPods(c, defaultNetworkCard, tc.demand)
+			short, _, enabled := c.datastoreTargetState(nil, defaultNetworkCard)
+			assert.Equal(t, tc.wantEnabled, enabled)
+			assert.Equal(t, tc.wantShort, short)
+		})
+	}
+}
+
+func TestDemandAndTheWarmTargetCombineAsAMaxNotASum(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	for _, tc := range []struct{ warmIPTarget, demand, wantShort int }{
+		{5, 0, 5}, {5, 3, 5}, {3, 5, 5}, {5, 5, 5}, {2, 7, 7},
+	} {
+		c := demandContext(m, false, tc.warmIPTarget, 0)
+		waitingPods(c, defaultNetworkCard, tc.demand)
+		short, _, _ := c.datastoreTargetState(nil, defaultNetworkCard)
+		assert.Equal(t, tc.wantShort, short,
+			"warm target %d with %d waiting must be the max, a sum would ask for %d",
+			tc.warmIPTarget, tc.demand, tc.warmIPTarget+tc.demand)
+	}
+}
+
+func TestCoolingAddressesDoNotHideAWaitingPod(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	for _, tc := range []struct {
+		name         string
+		warmIPTarget int
+	}{
+		{"the default configuration with no warm target set", 0},
+		{"WARM_IP_TARGET of one", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := demandContext(m, false, tc.warmIPTarget, 0)
+			ds := coolingAddresses(t, c, 14)
+			stats := ds.GetIPStats(ipV4AddrFamily)
+			assert.Equal(t, 14, stats.TotalIPs)
+			assert.Equal(t, 14, stats.CooldownIPs)
+			assert.Equal(t, 14, stats.AvailableAddresses(), "the stock accounting counts every cooling address")
+			assert.Equal(t, 0, stats.AssignableAddresses(), "none of them can be assigned to a pod")
+
+			assert.False(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+				"with nothing waiting the node must not grow, that is upstream 1451")
+
+			waitingPods(c, defaultNetworkCard, 1)
+			assert.True(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+				"one refused pod with no assignable address is an unambiguous shortfall")
+
+			if tc.warmIPTarget == noWarmIPTarget {
+				assert.Equal(t, 14, c.GetENIResourcesToAllocate(defaultNetworkCard),
+					"the default path still asks for a full ENI of addresses, demand does not switch it to rank 1 sizing")
+			}
+		})
+	}
+}
+
+func TestCoolingPrefixesDoNotHideAWaitingPod(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	{
+		c := demandContext(m, true, 0, 0)
+		ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+		assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+		_, prefix, err := net.ParseCIDR("10.41.0.0/28")
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, *prefix, true))
+		for i := 1; i <= 16; i++ {
+			key := datastore.IPAMKey{NetworkName: "net0", ContainerID: fmt.Sprintf("pcool-%d", i), IfName: "eth0"}
+			_, _, _, err := ds.AssignPodIPv4Address(key, datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: fmt.Sprintf("pgone-%d", i)})
+			assert.NoError(t, err)
+			_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+			assert.NoError(t, err)
+		}
+		stats := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 16, stats.CooldownIPs)
+		assert.Equal(t, 0, stats.AssignableAddresses())
+
+		assert.False(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+			"a churned but idle prefix must not pull another one")
+
+		waitingPods(c, defaultNetworkCard, 1)
+		assert.True(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+			"one refused pod with every address cooling must grow")
+	}
+}
+
+func TestPrefixModeGrowsWholePrefixesForWaitingPods(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	_, numIPsPerPrefix, _ := datastore.GetPrefixDelegationDefaults()
+	assert.Equal(t, 16, numIPsPerPrefix, "the quantum is what makes one waiting pod cost a whole /28")
+
+	for _, tc := range []struct{ demand, wantPrefixes int }{
+		{0, 1}, {1, 1}, {15, 1}, {16, 1}, {17, 2}, {32, 2}, {33, 3},
+	} {
+		c := demandContext(m, true, numIPsPerPrefix, 0)
+		waitingPods(c, defaultNetworkCard, tc.demand)
+		short, _, enabled := c.datastoreTargetState(nil, defaultNetworkCard)
+		assert.True(t, enabled)
+		assert.Equal(t, tc.wantPrefixes, short, "demand %d", tc.demand)
+		assert.Equal(t, max(1, tc.wantPrefixes), c.getPrefixesNeeded(defaultNetworkCard), "demand %d", tc.demand)
+	}
+}
+
+func TestGrowingForWaitingPodsReleasesOnceTheyAreServed(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := demandContext(m, false, 0, 2)
+	ds := coolingAddresses(t, c, 14)
+	waitingPods(c, defaultNetworkCard, 2)
+
+	short, over, _ := c.datastoreTargetState(nil, defaultNetworkCard)
+	assert.Equal(t, 2, short, "two refused pods against fourteen cooling addresses is a shortfall of two")
+	assert.Equal(t, 0, over)
+
+	for i := 15; i <= 16; i++ {
+		assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, net.IPNet{
+			IP: net.ParseIP(fmt.Sprintf("10.40.0.%d", i)), Mask: net.CIDRMask(32, 32),
+		}, false))
+	}
+	short, over, _ = c.datastoreTargetState(nil, defaultNetworkCard)
+	assert.Equal(t, 0, short, "the demand is filled, so a second allocation is not requested")
+	assert.Equal(t, 0, over, "the two new addresses are earmarked for the waiting pods")
+
+	for i := 0; i < 2; i++ {
+		c.clearUnfilledDemand(fmt.Sprintf("default/pod-%d", i))
+	}
+	short, over, _ = c.datastoreTargetState(nil, defaultNetworkCard)
+	assert.Equal(t, 0, short)
+	assert.Equal(t, 2, over, "the surplus is offered for release once the waiting pods are served")
+}
+
+func TestTryFreeENIHoldsTheENIThatWaitingPodsNeed(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := demandContext(m, false, 1, 0)
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(secENIid, secDevice, false, false, false, networkutils.CalculateRouteTableId(secDevice, 0), ""))
+	for i := 1; i <= 14; i++ {
+		assert.NoError(t, ds.AddIPv4CidrToStore(secENIid, net.IPNet{
+			IP: net.ParseIP(fmt.Sprintf("10.20.0.%d", i)), Mask: net.CIDRMask(32, 32),
+		}, false))
+	}
+
+	stats := ds.GetIPStats(ipV4AddrFamily)
+	assert.Equal(t, 14, stats.AvailableAddresses())
+	assert.Equal(t, 1, c.demandSizedWarmIPTarget(c.warmIPTarget, defaultNetworkCard))
+	_, over, _ := c.datastoreTargetState(stats, defaultNetworkCard)
+	assert.Equal(t, 13, over, "with nothing waiting, everything above the warm target is offered for release")
+
+	waitingPods(c, defaultNetworkCard, 2)
+	assert.Equal(t, 2, c.demandSizedWarmIPTarget(c.warmIPTarget, defaultNetworkCard),
+		"tryFreeENI must pass the waiting-pod count, or getDeletableENI treats the ENI as spare")
+	_, over, _ = c.datastoreTargetState(stats, defaultNetworkCard)
+	assert.Equal(t, 12, over, "two of the fourteen are earmarked for the waiting pods")
+	assert.Equal(t, "", ds.RemoveUnusedENIFromStore(c.warmIPTarget, c.minimumIPTarget, c.warmPrefixTarget),
+		"a young ENI is never deletable, which is the outer rate limit on any attach/detach loop")
+}
+
+func TestAddressesForGrowthSwitchesOnDemandNotOnConfiguration(t *testing.T) {
+	stats := &datastore.DataStoreStats{TotalIPs: 10, AssignedIPs: 4, CooldownIPs: 3}
+	assert.Equal(t, 6, addressesForGrowth(stats, 0), "with nothing waiting the accounting is stock")
+	assert.Equal(t, 3, addressesForGrowth(stats, 1), "one refused pod switches the count to the assignable addresses")
+	assert.Equal(t, 3, addressesForGrowth(stats, 9), "the count does not scale with the demand")
+}
+
+func churnOneIPAMDPod(t *testing.T, ds *datastore.DataStore, sandbox string) {
+	t.Helper()
+	key := datastore.IPAMKey{NetworkName: "net0", ContainerID: sandbox, IfName: "eth0"}
+	_, _, _, err := ds.AssignPodIPv4Address(key, datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: sandbox})
+	assert.NoError(t, err)
+	_, _, _, _, _, err = ds.UnassignPodIPAddress(key)
+	assert.NoError(t, err)
+}
+
+func TestAPoolAtItsWarmTargetDoesNotGrowForOneCoolingAddress(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	for _, tc := range []struct {
+		name     string
+		enablePD bool
+	}{
+		{"secondary IP mode", false},
+		{"prefix delegation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := demandContext(m, tc.enablePD, 0, 0)
+			c.maxPods = 500
+			ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+			assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+
+			if tc.enablePD {
+				c.warmPrefixTarget = 1
+				c.maxIPsPerENI = 256
+				c.maxPrefixesPerENI = 16
+				_, ipnet, err := net.ParseCIDR("10.42.0.0/28")
+				assert.NoError(t, err)
+				assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, *ipnet, true))
+			} else {
+				c.warmENITarget = 1
+				c.maxIPsPerENI = 3
+				for _, a := range []string{"10.42.1.1", "10.42.1.2", "10.42.1.3"} {
+					assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, net.IPNet{IP: net.ParseIP(a), Mask: net.CIDRMask(32, 32)}, false))
+				}
+			}
+
+			churnOneIPAMDPod(t, ds, "churn-1")
+			assert.Equal(t, 1, ds.GetIPStats(ipV4AddrFamily).CooldownIPs)
+
+			assert.False(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+				"the pool is at its warm target and no pod has been refused, so growing here is the spurious growth that forced a default-off flag on #3927")
+
+			waitingPods(c, defaultNetworkCard, 1)
+			assert.True(t, c.isDatastorePoolTooLow()[defaultNetworkCard].IsLow,
+				"a refused pod against a cooling address is an unambiguous shortfall")
+		})
+	}
+}
+
+func TestShouldRemoveExtraENIsDoesNotCountCoolingAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := demandContext(m, false, 0, 0)
+	c.warmENITarget = 1
+	c.maxIPsPerENI = 14
+
+	atTarget := &datastore.DataStoreStats{TotalIPs: 28, AssignedIPs: 0, CooldownIPs: 0}
+	assert.True(t, c.shouldRemoveExtraENIs(atTarget, defaultNetworkCard),
+		"two idle ENIs' worth of addresses is one more than the target needs")
+
+	churning := &datastore.DataStoreStats{TotalIPs: 28, AssignedIPs: 0, CooldownIPs: 1}
+	assert.False(t, c.shouldRemoveExtraENIs(churning, defaultNetworkCard),
+		"a cooling address is being held for the next pod, so it is not part of a spare ENI")
+}
+
+func TestExtraPrefixesOverWarmTargetExcludesACoolingPrefix(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := demandContext(m, true, 0, 0)
+	c.warmPrefixTarget = 1
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+	for _, cidr := range []string{"10.43.0.0/28", "10.43.0.16/28", "10.43.0.32/28"} {
+		_, ipnet, err := net.ParseCIDR(cidr)
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, *ipnet, true))
+	}
+	assert.Equal(t, 2, c.computeExtraPrefixesOverWarmTarget(defaultNetworkCard),
+		"three free prefixes against a warm prefix target of one")
+	assert.True(t, c.isDatastorePoolTooHigh(ds.GetIPStats(ipV4AddrFamily), defaultNetworkCard))
+
+	churnOneIPAMDPod(t, ds, "churn-1")
+
+	assert.Equal(t, 1, c.computeExtraPrefixesOverWarmTarget(defaultNetworkCard),
+		"the prefix holding a cooling address is not offered for release")
+}
+
+func TestPrefixesNeededForTheWarmTargetCountCoolingAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := demandContext(m, true, 16, 0)
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+	for _, cidr := range []string{"10.44.0.0/28", "10.44.0.16/28"} {
+		_, ipnet, err := net.ParseCIDR(cidr)
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore(primaryENIid, *ipnet, true))
+	}
+
+	_, over, enabled := c.datastoreTargetState(nil, defaultNetworkCard)
+	assert.True(t, enabled)
+	assert.Equal(t, 1, over, "two idle prefixes against a warm target of sixteen leaves one spare")
+
+	churnOneIPAMDPod(t, ds, "churn-1")
+
+	_, over, enabled = c.datastoreTargetState(nil, defaultNetworkCard)
+	assert.True(t, enabled)
+	assert.Equal(t, 0, over, "the cooling address occupies prefix space, so neither prefix is spare")
+}
+
+func TestCoolingAddressIsNotSurplus(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: testDatastore(),
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   defaultWarmENITarget,
+		warmIPTarget:    1,
+		maxPods:         110,
+		numNetworkCards: 1,
+	}
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	_ = ds.AddENI(primaryENIid, 0, true, false, false, networkutils.CalculateRouteTableId(0, 0), "")
+	for _, a := range []string{ipaddr01, ipaddr02, ipaddr03} {
+		_ = ds.AddIPv4CidrToStore(primaryENIid, net.IPNet{IP: net.ParseIP(a), Mask: net.IPv4Mask(255, 255, 255, 255)}, false)
+	}
+	keys := []datastore.IPAMKey{
+		{NetworkName: "net0", ContainerID: "sandbox-1", IfName: "eth0"},
+		{NetworkName: "net0", ContainerID: "sandbox-2", IfName: "eth0"},
+	}
+	for _, k := range keys {
+		_, _, _, err := ds.AssignPodIPv4Address(k, datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: k.ContainerID})
+		assert.NoError(t, err)
+	}
+
+	stats := ds.GetIPStats(ipV4AddrFamily)
+	_, over, _ := c.datastoreTargetState(stats, defaultNetworkCard)
+	assert.Equal(t, 0, over)
+	assert.False(t, c.isDatastorePoolTooHigh(stats, defaultNetworkCard))
+
+	_, _, _, _, _, err := ds.UnassignPodIPAddress(keys[0])
+	assert.NoError(t, err)
+
+	stats = ds.GetIPStats(ipV4AddrFamily)
+	assert.Equal(t, 1, stats.CooldownIPs)
+	_, over, _ = c.datastoreTargetState(stats, defaultNetworkCard)
+	assert.Equal(t, 0, over, "the cooling address is held for the next pod, so the pool is not over target")
+	assert.False(t, c.isDatastorePoolTooHigh(stats, defaultNetworkCard),
+		"a single pod churn must not trigger a release at WARM_IP_TARGET=1")
+	assert.Len(t, ds.FindFreeableCidrs(primaryENIid), 1,
+		"only the genuinely idle address is a release candidate")
+}
+
+func multiCardDemandContext(m *testMocks, cards ...int) *IPAMContext {
+	var stores []*datastore.DataStore
+	for _, card := range cards {
+		stores = append(stores, datastore.NewDataStore(log, datastore.NullCheckpoint{}, false, card))
+	}
+	return &IPAMContext{
+		awsClient:       m.awsutils,
+		networkClient:   m.network,
+		primaryIP:       make(map[string]string),
+		dataStoreAccess: &datastore.DataStoreAccess{DataStores: stores},
+		enableIPv4:      true,
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   defaultWarmENITarget,
+		maxPods:         110,
+		numNetworkCards: len(cards),
+	}
+}
+
+func TestDemandCardForPodIsStableAcrossRetries(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	first := c.demandCardForPod("default/pod-a")
+	for i := 0; i < 100; i++ {
+		assert.Equal(t, first, c.demandCardForPod("default/pod-a"),
+			"every retry by one pod must pick the same card, or one pod becomes several units of demand")
+	}
+}
+
+func TestDemandCardForPodSpreadsOverEveryCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	picked := map[int]int{}
+	for i := 0; i < 400; i++ {
+		picked[c.demandCardForPod(fmt.Sprintf("default/pod-%d", i))]++
+	}
+	assert.Len(t, picked, 4, "demand from distinct pods must reach every card, not pile onto one")
+}
+
+func TestDemandCardForPodReturnsAManagedCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 2, 3)
+	picked := map[int]int{}
+	for i := 0; i < 400; i++ {
+		card := c.demandCardForPod(fmt.Sprintf("default/pod-%d", i))
+		assert.Contains(t, []int{0, 2, 3}, card,
+			"card indices are not contiguous when a card is unmanaged, so the hash indexes the data store list")
+		picked[card]++
+	}
+	assert.Len(t, picked, 3)
+}
+
+func TestDemandCardForPodIsCardZeroOnASingleCardNode(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0)
+	assert.Equal(t, defaultNetworkCard, c.demandCardForPod("default/pod-a"))
+}
+
+func TestUnfilledDemandIsNotRecordedWhereNothingConsumesIt(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	cases := []struct {
+		name     string
+		mutate   func(*IPAMContext)
+		recorded bool
+	}{
+		{name: "IPv4 with ENI provisioning", mutate: func(*IPAMContext) {}, recorded: true},
+		{name: "IPv6", mutate: func(c *IPAMContext) { c.enableIPv6 = true }, recorded: false},
+		{name: "ENI provisioning disabled", mutate: func(c *IPAMContext) { c.disableENIProvisioning = true }, recorded: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := unfilledDemandContext(t, m)
+			tc.mutate(c)
+			for i := 0; i < 1000; i++ {
+				c.recordUnfilledDemand(defaultNetworkCard, fmt.Sprintf("default/pod-%d", i))
+			}
+			if tc.recorded {
+				assert.Len(t, c.unfilledDemand[defaultNetworkCard], 1000)
+				return
+			}
+			assert.Empty(t, c.unfilledDemand,
+				"nothing reads recorded demand in this mode and unfilledDemandCount never runs to prune it, so each refused pod would leak a map entry for the life of the process")
+		})
+	}
+}
+
+func secondaryCardPrefixContext(m *testMocks) *IPAMContext {
+	return &IPAMContext{
+		awsClient:              m.awsutils,
+		networkClient:          m.network,
+		primaryIP:              make(map[string]string),
+		enableIPv4:             true,
+		enablePrefixDelegation: true,
+		dataStoreAccess: &datastore.DataStoreAccess{DataStores: []*datastore.DataStore{
+			datastore.NewDataStore(log, datastore.NullCheckpoint{}, true, defaultNetworkCard),
+			datastore.NewDataStore(log, datastore.NullCheckpoint{}, true, 1),
+		}},
+		maxIPsPerENI:      256,
+		maxPrefixesPerENI: 16,
+		maxENI:            4,
+		warmENITarget:     defaultWarmENITarget,
+		warmIPTarget:      noWarmIPTarget,
+		minimumIPTarget:   noMinimumIPTarget,
+		warmPrefixTarget:  defaultWarmPrefixTarget,
+		maxPods:           110,
+		numNetworkCards:   2,
+	}
+}
+
+func addPrefixesToCard(t *testing.T, c *IPAMContext, networkCard int, prefixes ...string) *datastore.DataStore {
+	t.Helper()
+	ds := c.dataStoreAccess.GetDataStore(networkCard)
+	eniID := fmt.Sprintf("eni-card-%d", networkCard)
+	assert.NoError(t, ds.AddENI(eniID, networkCard, networkCard == defaultNetworkCard, false, false,
+		networkutils.CalculateRouteTableId(networkCard, networkCard), ""))
+	for _, prefix := range prefixes {
+		_, cidr, err := net.ParseCIDR(prefix)
+		assert.NoError(t, err)
+		assert.NoError(t, ds.AddIPv4CidrToStore(eniID, *cidr, true))
+	}
+	return ds
+}
+
+func TestSecondaryCardReportsShortInPrefixesNotAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	cases := []struct {
+		waiting        int
+		wantShort      int
+		wantToAllocate int
+	}{
+		{waiting: 1, wantShort: 1, wantToAllocate: 1},
+		{waiting: 8, wantShort: 1, wantToAllocate: 1},
+		{waiting: 20, wantShort: 2, wantToAllocate: 2},
+		{waiting: 33, wantShort: 3, wantToAllocate: 3},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d waiting pods", tc.waiting), func(t *testing.T) {
+			c := secondaryCardPrefixContext(m)
+			waitingPods(c, 1, tc.waiting)
+
+			short, _, enabled := c.datastoreTargetState(nil, 1)
+			assert.True(t, enabled)
+			assert.Equal(t, tc.wantShort, short,
+				"getPrefixesNeeded reads this as a prefix count, so an address shortage returned raw allocates a /28 per waiting pod")
+			assert.Equal(t, tc.wantToAllocate, c.getPrefixesNeeded(1))
+		})
+	}
+}
+
+func TestSecondaryCardReportsOverInPrefixesNotAddresses(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	t.Run("one free prefix is the minimum, not surplus", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		addPrefixesToCard(t, c, 1, prefix01)
+
+		stats := c.dataStoreAccess.GetDataStore(1).GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 16, stats.TotalIPs)
+
+		_, over, enabled := c.datastoreTargetState(stats, 1)
+		assert.True(t, enabled)
+		assert.Equal(t, 0, over,
+			"a raw address surplus of 15 is read as 15 freeable prefixes, which releases the card's only prefix and leaves it below its minimum")
+		assert.False(t, c.isDatastorePoolTooHigh(stats, 1))
+	})
+
+	t.Run("one spare prefix beside a used one is one prefix over", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		ds := addPrefixesToCard(t, c, 1, prefix01, prefix02)
+		_, _, _, err := ds.AssignPodIPv4Address(
+			datastore.IPAMKey{NetworkName: "net0", ContainerID: "sandbox-1", IfName: "eth0"},
+			datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "pod-1"})
+		assert.NoError(t, err)
+
+		stats := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 32, stats.TotalIPs)
+		assert.Equal(t, 1, stats.AssignedIPs)
+
+		_, over, enabled := c.datastoreTargetState(stats, 1)
+		assert.True(t, enabled)
+		assert.Equal(t, 1, over, "one of the two prefixes is freeable and the other covers the warm target")
+		assert.True(t, c.isDatastorePoolTooHigh(stats, 1))
+	})
+}

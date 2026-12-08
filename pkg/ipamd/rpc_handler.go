@@ -257,6 +257,15 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 
 			ipsAllocated += 1
 		}
+
+		podKey := unfilledDemandKey(in.K8S_POD_NAMESPACE, in.K8S_POD_NAME, in.ContainerID)
+		if ipsAllocated < ipsRequired {
+			if len(starvedCards) > 0 {
+				s.ipamContext.recordDemandForRefusedAdd(podKey, ipsRequired)
+			}
+		} else {
+			s.ipamContext.clearUnfilledDemand(podKey)
+		}
 	}
 
 	if errors != nil {
