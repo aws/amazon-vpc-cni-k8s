@@ -431,7 +431,10 @@ func (ds *DataStore) ReadBackingStore(isv6Enabled bool) error {
 }
 
 // restoreCooldownsUnsafe puts each checkpointed address back into the cooldown period it was in
-// when the checkpoint was written, so that a restart does not make it immediately assignable.
+// when the checkpoint was written, so that a restart does not make it immediately assignable. A
+// timestamp ahead of the current clock is clamped to now, because the serialised timestamp carries
+// no monotonic reading and a backward clock adjustment would otherwise hold the address well past
+// its cooldown.
 func (ds *DataStore) restoreCooldownsUnsafe(cooldowns []CheckpointEntry, isv6Enabled bool) {
 	for _, cooldown := range cooldowns {
 		strAddr := cooldown.IPv4
@@ -443,6 +446,9 @@ func (ds *DataStore) restoreCooldownsUnsafe(cooldowns []CheckpointEntry, isv6Ena
 			continue
 		}
 		unassignedTime := time.Unix(0, cooldown.UnassignedTimestamp)
+		if now := time.Now(); unassignedTime.After(now) {
+			unassignedTime = now
+		}
 		if time.Since(unassignedTime) > ds.ipCooldownPeriod {
 			continue
 		}

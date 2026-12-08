@@ -2956,3 +2956,39 @@ func TestAnExpiredCooldownIsNotRestored(t *testing.T) {
 	assert.Equal(t, 0, ds.GetIPStats("4").CooldownIPs)
 	assert.Equal(t, 1, ds.GetIPStats("4").AssignableAddresses())
 }
+
+func addressInStore(ds *DataStore, ip string) *AddressInfo {
+	for _, eni := range ds.eniPool {
+		for _, cidr := range eni.AvailableIPv4Cidrs {
+			if addr, ok := cidr.IPAddresses[ip]; ok {
+				return addr
+			}
+		}
+	}
+	return nil
+}
+
+func TestACooldownFromTheFutureIsClampedToNow(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	checkpoint := NewTestCheckpoint(CheckpointData{
+		Version:   CheckpointFormatVersion,
+		Cooldowns: []CheckpointEntry{{IPv4: "1.1.1.1", UnassignedTimestamp: future.UnixNano()}},
+	})
+	ds := NewDataStore(Testlog, checkpoint, false, defaultNetworkCard)
+	ds.netLink = emptyLinkList(t)
+	assert.NoError(t, ds.AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), ""))
+	assert.NoError(t, ds.AddIPv4CidrToStore("eni-1", net.IPNet{IP: net.ParseIP("1.1.1.1"), Mask: net.IPv4Mask(255, 255, 255, 255)}, false))
+
+	assert.NoError(t, ds.ReadBackingStore(false))
+	restoredAt := time.Now()
+
+	addr := addressInStore(ds, "1.1.1.1")
+	assert.NotNil(t, addr)
+	assert.False(t, addr.UnassignedTime.After(restoredAt),
+		"a checkpoint written before the clock stepped backwards must not leave the cooldown start in the future")
+	assert.LessOrEqual(t, time.Until(addr.UnassignedTime.Add(ds.ipCooldownPeriod)), ds.ipCooldownPeriod,
+		"the cooldown must still end within one cooldown period of now, not one period after a future timestamp")
+	assert.Equal(t, 1, ds.GetIPStats("4").CooldownIPs,
+		"clamping must keep the address in cooldown, not drop it and hand the address straight to the next pod")
+	assert.Equal(t, 0, ds.GetIPStats("4").AssignableAddresses())
+}
