@@ -2075,8 +2075,10 @@ func unfilledDemandKey(namespace, name, containerID string) string {
 }
 
 // recordUnfilledDemand notes that a pod asked for an address on this network card and the data store had none.
+// It is a no-op in IPv6 mode and when ENI provisioning is disabled, where no pool growth reads the record and
+// nothing prunes it.
 func (c *IPAMContext) recordUnfilledDemand(networkCard int, podKey string) {
-	if podKey == "" {
+	if podKey == "" || c.enableIPv6 || c.disableENIProvisioning {
 		return
 	}
 	c.unfilledDemandLock.Lock()

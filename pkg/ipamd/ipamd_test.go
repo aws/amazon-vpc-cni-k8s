@@ -5217,3 +5217,34 @@ func TestDemandCardForPodIsCardZeroOnASingleCardNode(t *testing.T) {
 	c := multiCardDemandContext(m, 0)
 	assert.Equal(t, defaultNetworkCard, c.demandCardForPod("default/pod-a"))
 }
+
+func TestUnfilledDemandIsNotRecordedWhereNothingConsumesIt(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	cases := []struct {
+		name     string
+		mutate   func(*IPAMContext)
+		recorded bool
+	}{
+		{name: "IPv4 with ENI provisioning", mutate: func(*IPAMContext) {}, recorded: true},
+		{name: "IPv6", mutate: func(c *IPAMContext) { c.enableIPv6 = true }, recorded: false},
+		{name: "ENI provisioning disabled", mutate: func(c *IPAMContext) { c.disableENIProvisioning = true }, recorded: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := unfilledDemandContext(t, m)
+			tc.mutate(c)
+			for i := 0; i < 1000; i++ {
+				c.recordUnfilledDemand(defaultNetworkCard, fmt.Sprintf("default/pod-%d", i))
+			}
+			if tc.recorded {
+				assert.Len(t, c.unfilledDemand[defaultNetworkCard], 1000)
+				return
+			}
+			assert.Empty(t, c.unfilledDemand,
+				"nothing reads recorded demand in this mode and unfilledDemandCount never runs to prune it, so each refused pod would leak a map entry for the life of the process")
+		})
+	}
+}
