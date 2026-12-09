@@ -509,6 +509,10 @@ func (c *IPAMContext) nodeInit(ctx context.Context) error {
 
 	primaryENIMac := c.awsClient.GetPrimaryENImac()
 
+	// Traffic leaving non-ENI interfaces is not SNATed. Resolve them before the SNAT rules are programmed, so that the rules for
+	// an already running node are not removed and re-added.
+	c.refreshSNATExcludedInterfaces()
+
 	// For multi-card IPv4, non-VPC traffic is still routed out of Primary ENI
 	err = c.networkClient.SetupHostNetwork(vpcCIDRs, primaryENIMac, &primaryIP, c.enablePodENI, c.enableIPv6)
 	if err != nil {
@@ -775,6 +779,21 @@ func (c *IPAMContext) configureIPRulesForPods() error {
 	return nil
 }
 
+// refreshSNATExcludedInterfaces looks up the interfaces that are not ENIs and excludes the traffic leaving
+// through them from SNAT. It returns true if the set of excluded interfaces changed, in which case the SNAT rules
+// have to be updated. Interfaces that are hotplugged later are picked up by the periodic call.
+func (c *IPAMContext) refreshSNATExcludedInterfaces() bool {
+	if c.enableIPv6 {
+		return false
+	}
+	macs, err := c.awsClient.GetNonENIInterfaceMACs()
+	if err != nil {
+		log.Warnf("unable to list non-ENI interfaces to exclude from SNAT: %v", err)
+		return false
+	}
+	return c.networkClient.SetSNATExcludedMACs(macs)
+}
+
 func (c *IPAMContext) updateCIDRsRulesOnChange(oldVPCCIDRs []string) []string {
 	var newVPCCIDRs []string
 	var err error
@@ -795,7 +814,7 @@ func (c *IPAMContext) updateCIDRsRulesOnChange(oldVPCCIDRs []string) []string {
 
 	old := sets.NewString(oldVPCCIDRs...)
 	new := sets.NewString(newVPCCIDRs...)
-	if !old.Equal(new) {
+	if !old.Equal(new) || c.refreshSNATExcludedInterfaces() {
 		err = c.networkClient.UpdateHostSNATRules(newVPCCIDRs, c.awsClient.GetPrimaryENImac(), &primaryIP,
 			c.enableIPv6)
 		if err != nil {

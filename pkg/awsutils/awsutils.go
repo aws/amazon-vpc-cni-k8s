@@ -187,6 +187,9 @@ type APIs interface {
 	// GetPrimaryENImac returns the mac address of the primary ENI
 	GetPrimaryENImac() string
 
+	// GetNonENIInterfaceMACs returns the MAC addresses of the interfaces that are not ENIs
+	GetNonENIInterfaceMACs() ([]string, error)
+
 	// SetUnmanagedENIs sets the list of unmanaged ENI IDs
 	SetUnmanagedENIs(eniIDs []string)
 
@@ -795,15 +798,59 @@ func (cache *EC2InstanceMetadataCache) GetAttachedENIs() (eniList []ENIMetadata,
 	}
 	log.Debugf("Total number of interfaces found: %d ", len(macs))
 
-	enis := make([]ENIMetadata, len(macs))
+	enis := make([]ENIMetadata, 0, len(macs))
 	// retrieve the attached ENIs
-	for i, mac := range macs {
-		enis[i], err = cache.getENIMetadata(mac)
+	for _, mac := range macs {
+		if cache.isNonENIInterface(ctx, mac) {
+			log.Infof("Skipping interface %s: not an ENI", mac)
+			continue
+		}
+		eni, err := cache.getENIMetadata(mac)
 		if err != nil {
 			return nil, errors.Wrapf(err, "get attached ENIs: failed to retrieve ENI metadata for ENI: %s", mac)
 		}
+		enis = append(enis, eni)
 	}
 	return enis, nil
+}
+
+// isNonENIInterface returns true for an interface that is not an ENI. IMDS has no interface-id for it and EC2 does
+// not list an ENI with its MAC attached to this instance. Any other missing interface-id, or a failed EC2 lookup,
+// returns false and is left to getENIMetadata to report, so a transient IMDS 404 on a real ENI is never mistaken for
+// a detached ENI.
+func (cache *EC2InstanceMetadataCache) isNonENIInterface(ctx context.Context, mac string) bool {
+	if _, err := cache.imds.GetInterfaceID(ctx, mac); !IsNotFound(err) {
+		return false
+	}
+	result, err := cache.ec2SVC.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		Filters: []ec2types.Filter{
+			{Name: aws.String("mac-address"), Values: []string{mac}},
+			{Name: aws.String("attachment.instance-id"), Values: []string{cache.instanceID}},
+		},
+	})
+	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
+	if err != nil {
+		awsAPIErrInc("DescribeNetworkInterfaces", err)
+		return false
+	}
+	return len(result.NetworkInterfaces) == 0
+}
+
+// GetNonENIInterfaceMACs returns the MAC addresses of the interfaces that are not ENIs.
+func (cache *EC2InstanceMetadataCache) GetNonENIInterfaceMACs() ([]string, error) {
+	ctx := context.TODO()
+	macs, err := cache.imds.GetMACs(ctx)
+	if err != nil {
+		awsAPIErrInc("GetMACs", err)
+		return nil, err
+	}
+	var nonENIMACs []string
+	for _, mac := range macs {
+		if cache.isNonENIInterface(ctx, mac) {
+			nonENIMACs = append(nonENIMACs, mac)
+		}
+	}
+	return nonENIMACs, nil
 }
 
 func (cache *EC2InstanceMetadataCache) getENIMetadata(eniMAC string) (ENIMetadata, error) {

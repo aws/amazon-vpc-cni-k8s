@@ -123,6 +123,8 @@ func setup(t *testing.T) *testMocks {
 		eniconfig: mock_eniconfig.NewMockENIConfig(ctrl),
 	}
 	m.awsutils.EXPECT().IsHyperPod().DoAndReturn(func() bool { return m.isHyperPod }).AnyTimes()
+	m.awsutils.EXPECT().GetNonENIInterfaceMACs().Return(nil, nil).AnyTimes()
+	m.network.EXPECT().SetSNATExcludedMACs(gomock.Any()).Return(false).AnyTimes()
 	return m
 }
 
@@ -4467,6 +4469,27 @@ func TestIncreaseDatastorePoolSubnetDiscoveryENIFailureStartsCooldown(t *testing
 			assert.NoError(t, mockContext.increaseDatastorePool(ctx, defaultNetworkCard))
 		})
 	}
+}
+
+func TestRefreshSNATExcludedInterfaces(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockAWS := mock_awsutils.NewMockAPIs(ctrl)
+	mockNetwork := mock_networkutils.NewMockNetworkAPIs(ctrl)
+	nonENIMACs := []string{"02:04:a0:bb:44:89"}
+
+	c := &IPAMContext{awsClient: mockAWS, networkClient: mockNetwork}
+	mockAWS.EXPECT().GetNonENIInterfaceMACs().Return(nonENIMACs, nil)
+	mockNetwork.EXPECT().SetSNATExcludedMACs(nonENIMACs).Return(true)
+	assert.True(t, c.refreshSNATExcludedInterfaces())
+
+	// A lookup failure keeps the current rules.
+	mockAWS.EXPECT().GetNonENIInterfaceMACs().Return(nil, errors.New("imds down"))
+	assert.False(t, c.refreshSNATExcludedInterfaces())
+
+	// IPv6 mode has no SNAT rules.
+	c.enableIPv6 = true
+	assert.False(t, c.refreshSNATExcludedInterfaces())
 }
 
 func newIPv6TestContext(m *testMocks) *IPAMContext {
