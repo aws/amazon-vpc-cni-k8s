@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"syscall"
 	"testing"
 	"time"
@@ -622,6 +623,82 @@ func TestSetupHostNetwork_ZeroCIDRNormalization(t *testing.T) {
 
 	exists, _ = mockIptConcrete.Exists("nat", "AWS-CONNMARK-CHAIN-0", "-d", "0.0.0.0/0", "-m", "comment", "--comment", "AWS CONNMARK CHAIN", "-j", "RETURN")
 	assert.True(t, exists, "CONNMARK exclusion rule for 0.0.0.0/0 should survive second setup")
+}
+
+func TestSetSNATExcludedMACs(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	assert.NoError(t, err)
+	// the loopback interface has an empty MAC, so use any interface that has one
+	var other net.Interface
+	for _, intf := range interfaces {
+		if len(intf.HardwareAddr) > 0 {
+			other = intf
+			break
+		}
+	}
+	if other.Name == "" {
+		t.Skip("no interface with a MAC address on this host")
+	}
+	// several interfaces can share a MAC (for example a NIC and its virtual function), all of them are excluded
+	var expectedNames []string
+	for _, intf := range interfaces {
+		if intf.HardwareAddr.String() == other.HardwareAddr.String() {
+			expectedNames = append(expectedNames, intf.Name)
+		}
+	}
+	sort.Strings(expectedNames)
+
+	ln := &linuxNetwork{}
+	assert.False(t, ln.SetSNATExcludedMACs(nil), "empty set is not a change")
+	assert.True(t, ln.SetSNATExcludedMACs([]string{other.HardwareAddr.String(), "02:00:00:00:00:99"}),
+		"known MAC resolves to a name, unknown MAC (not hotplugged yet) is ignored")
+	assert.Equal(t, expectedNames, ln.excludeSNATMACIfaces)
+	assert.False(t, ln.SetSNATExcludedMACs([]string{other.HardwareAddr.String()}), "same set is not a change")
+	assert.True(t, ln.SetSNATExcludedMACs(nil), "interface removed")
+	assert.Empty(t, ln.excludeSNATMACIfaces)
+}
+
+func TestSetupHostNetwork_ExcludeSNATMACInterfacesNeverPrimary(t *testing.T) {
+	ctrl, mockNetLink, _, mockNS, mockIpt := setup(t)
+	defer ctrl.Finish()
+
+	ln := &linuxNetwork{
+		useExternalSNAT:        false,
+		nodePortSupportEnabled: true,
+		mainENIMark:            defaultConnmark,
+		mtu:                    testMTU,
+		vethPrefix:             eniPrefix,
+		// resolved from MACs: one non-ENI interface plus the primary interface (lo in this test), which must be ignored
+		excludeSNATMACIfaces: []string{"enp54s0", "lo"},
+
+		netLink: mockNetLink,
+		ns:      mockNS,
+		connmark: &iptablesConnmark{
+			vethPrefix: eniPrefix,
+			mark:       defaultConnmark,
+			newIptables: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+				return mockIpt, nil
+			},
+		},
+		newIptables: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+			return mockIpt, nil
+		},
+	}
+	setupNetLinkMocks(ctrl, mockNetLink)
+	assert.NoError(t, ln.SetupHostNetwork([]string{"10.10.0.0/16"}, loopback, &testEniIPNet, false, false))
+
+	mockIptConcrete := mockIpt.(*mock_iptables.MockIptables)
+	exists, _ := mockIptConcrete.Exists("nat", "AWS-SNAT-CHAIN-0", "-o", "enp54s0", "-m", "comment", "--comment", "AWS SNAT CHAIN EXCLUSION", "-j", "RETURN")
+	assert.True(t, exists, "non-ENI interface must be excluded from SNAT")
+	exists, _ = mockIptConcrete.Exists("nat", "AWS-SNAT-CHAIN-0", "-o", "lo", "-m", "comment", "--comment", "AWS SNAT CHAIN EXCLUSION", "-j", "RETURN")
+	assert.False(t, exists, "the primary interface must never be excluded from SNAT")
+
+	// The interface disappears: its rule is cleaned up on the next update.
+	ln.excludeSNATMACIfaces = nil
+	setupNetLinkMocks(ctrl, mockNetLink)
+	assert.NoError(t, ln.SetupHostNetwork([]string{"10.10.0.0/16"}, loopback, &testEniIPNet, false, false))
+	exists, _ = mockIptConcrete.Exists("nat", "AWS-SNAT-CHAIN-0", "-o", "enp54s0", "-m", "comment", "--comment", "AWS SNAT CHAIN EXCLUSION", "-j", "RETURN")
+	assert.False(t, exists, "rule of a removed non-ENI interface must be cleaned up")
 }
 
 func TestSetupHostNetworkCleansUpStaleSNATRules(t *testing.T) {

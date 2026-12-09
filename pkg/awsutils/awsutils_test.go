@@ -29,6 +29,7 @@ import (
 
 	"github.com/aws/smithy-go"
 
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/sagemaker"
 	"github.com/golang/mock/gomock"
@@ -302,6 +303,164 @@ func TestGetAttachedENIs(t *testing.T) {
 		assert.Equal(t, len(ens), 2)
 		// Verify SubnetID is populated
 		assert.Equal(t, subnetID, ens[1].SubnetID)
+	}
+}
+
+// TestGetAttachedENIsSkipsNonENIInterfaces verifies that an interface with no interface-id in IMDS, and no ENI with
+// its MAC attached to the instance in EC2, is skipped instead of failing the whole call.
+func TestGetAttachedENIsSkipsNonENIInterfaces(t *testing.T) {
+	const nonENIMAC = "02:04:a0:bb:44:89"
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	mockMetadata := testMetadata(map[string]interface{}{
+		metadataMACPath:                                primaryMAC + " " + eni2MAC + " " + nonENIMAC,
+		metadataMACPath + eni2MAC:                      imdsMACFields,
+		metadataMACPath + eni2MAC + metadataDeviceNum:  eni2Device,
+		metadataMACPath + eni2MAC + metadataInterface:  eni2ID,
+		metadataMACPath + eni2MAC + metadataSubnetCIDR: subnetCIDR,
+		metadataMACPath + eni2MAC + metadataSubnetID:   subnetID,
+		metadataMACPath + eni2MAC + metadataIPv4s:      eni2PrivateIP,
+		metadataMACPath + nonENIMAC:                    "device-number",
+	})
+	mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).
+		Return(&ec2.DescribeNetworkInterfacesOutput{}, nil)
+
+	cache := &EC2InstanceMetadataCache{imds: TypedIMDS{mockMetadata}, ec2SVC: mockEC2, instanceID: instanceID}
+	enis, err := cache.GetAttachedENIs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, 2, len(enis))
+		for _, eni := range enis {
+			assert.NotEqual(t, nonENIMAC, eni.MAC)
+		}
+	}
+}
+
+// countingIMDS counts the requests made to IMDS.
+type countingIMDS struct {
+	EC2MetadataIface
+	calls int
+}
+
+func (c *countingIMDS) GetMetadata(ctx context.Context, params *imds.GetMetadataInput, optFns ...func(*imds.Options)) (*imds.GetMetadataOutput, error) {
+	c.calls++
+	return c.EC2MetadataIface.GetMetadata(ctx, params, optFns...)
+}
+
+// TestGetNonENIInterfaceMACs verifies that only physical interfaces that have no interface-id in IMDS and no ENI in
+// EC2 are returned, and that an interface is looked up once: later calls with the same interfaces make no IMDS or EC2
+// request, and an interface that shows up later is looked up on its own.
+func TestGetNonENIInterfaceMACs(t *testing.T) {
+	const nonENIMAC1 = "02:04:a0:bb:44:89"
+	const nonENIMAC2 = "02:04:a0:bb:44:90"
+	const unlistedMAC = "02:04:a0:bb:44:91"
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	data := testMetadata(map[string]interface{}{
+		metadataMACPath: primaryMAC + " " + eni2MAC + " " + nonENIMAC1 + " " + nonENIMAC2,
+		metadataMACPath + primaryMAC + metadataInterface: primaryeniID,
+		metadataMACPath + eni2MAC + metadataInterface:    eni2ID,
+	})
+	mockIMDS := &countingIMDS{EC2MetadataIface: data}
+	hostMACs := []string{primaryMAC, eni2MAC, nonENIMAC1, unlistedMAC}
+	cache := &EC2InstanceMetadataCache{
+		imds:         TypedIMDS{mockIMDS},
+		ec2SVC:       mockEC2,
+		instanceID:   instanceID,
+		physicalMACs: func() ([]string, error) { return hostMACs, nil },
+	}
+
+	// First call: one EC2 lookup, for the interface without an interface-id that IMDS lists. The interface IMDS does
+	// not list is not looked up in EC2.
+	mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).
+		Return(&ec2.DescribeNetworkInterfacesOutput{}, nil).Times(1)
+	macs, err := cache.GetNonENIInterfaceMACs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{nonENIMAC1}, macs)
+	}
+
+	// Same interfaces, but the unlisted one is still unclassified, so IMDS is read again and EC2 is not.
+	_, err = cache.GetNonENIInterfaceMACs()
+	assert.NoError(t, err)
+
+	// Once every interface is classified, nothing is requested.
+	hostMACs = []string{primaryMAC, eni2MAC, nonENIMAC1}
+	before := mockIMDS.calls
+	macs, err = cache.GetNonENIInterfaceMACs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{nonENIMAC1}, macs)
+	}
+	assert.Equal(t, before, mockIMDS.calls, "no IMDS request for interfaces that are already classified")
+
+	// A new interface is looked up on its own.
+	hostMACs = append(hostMACs, nonENIMAC2)
+	mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).
+		Return(&ec2.DescribeNetworkInterfacesOutput{}, nil).Times(1)
+	macs, err = cache.GetNonENIInterfaceMACs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{nonENIMAC1, nonENIMAC2}, macs)
+	}
+}
+
+// TestIsNonENIInterfaceCachesOnlyConclusiveResults verifies that a missing interface-id on an interface that EC2
+// lists as an ENI, or a failed EC2 lookup, is not cached, so the interface is looked up again, and that an ENI whose
+// interface-id is readable later is cached as an ENI.
+func TestIsNonENIInterfaceCachesOnlyConclusiveResults(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	data := testMetadata(map[string]interface{}{
+		metadataMACPath:           primaryMAC + " " + eni2MAC,
+		metadataMACPath + eni2MAC: imdsMACFields,
+	})
+	cache := &EC2InstanceMetadataCache{imds: TypedIMDS{data}, ec2SVC: mockEC2, instanceID: instanceID}
+	ctx := context.TODO()
+
+	gomock.InOrder(
+		mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(&ec2.DescribeNetworkInterfacesOutput{
+			NetworkInterfaces: []ec2types.NetworkInterface{{NetworkInterfaceId: aws.String(eni2ID)}},
+		}, nil),
+		mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(nil, errors.New("throttled")),
+	)
+	assert.False(t, cache.isNonENIInterface(ctx, eni2MAC))
+	assert.False(t, cache.isNonENIInterface(ctx, eni2MAC))
+	_, cached := cache.getIfaceClass(eni2MAC)
+	assert.False(t, cached)
+
+	// The interface-id shows up: the interface is an ENI, and is not looked up again.
+	data[metadataMACPath+eni2MAC+metadataInterface] = eni2ID
+	assert.False(t, cache.isNonENIInterface(ctx, eni2MAC))
+	class, cached := cache.getIfaceClass(eni2MAC)
+	assert.True(t, cached)
+	assert.Equal(t, ifaceIsENI, class)
+	assert.False(t, cache.isNonENIInterface(ctx, eni2MAC))
+}
+
+// TestGetAttachedENIsMissingInterfaceIDOfRealENIIsAnError verifies that a missing interface-id on an interface that
+// EC2 lists as an ENI of the instance still fails, so a transient IMDS 404 on a real ENI is not treated as detached.
+// The same applies if EC2 cannot be queried.
+func TestGetAttachedENIsMissingInterfaceIDOfRealENIIsAnError(t *testing.T) {
+	for name, describe := range map[string]func(*mock_ec2wrapper.MockEC2){
+		"ENI listed by EC2": func(m *mock_ec2wrapper.MockEC2) {
+			m.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(&ec2.DescribeNetworkInterfacesOutput{
+				NetworkInterfaces: []ec2types.NetworkInterface{{NetworkInterfaceId: aws.String(eni2ID)}},
+			}, nil)
+		},
+		"EC2 lookup fails": func(m *mock_ec2wrapper.MockEC2) {
+			m.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(nil, errors.New("throttled"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl, mockEC2 := setup(t)
+			defer ctrl.Finish()
+			mockMetadata := testMetadata(map[string]interface{}{
+				metadataMACPath:           primaryMAC + " " + eni2MAC,
+				metadataMACPath + eni2MAC: imdsMACFields,
+			})
+			describe(mockEC2)
+
+			cache := &EC2InstanceMetadataCache{imds: TypedIMDS{mockMetadata}, ec2SVC: mockEC2, instanceID: instanceID}
+			_, err := cache.GetAttachedENIs()
+			assert.Error(t, err)
+		})
 	}
 }
 
