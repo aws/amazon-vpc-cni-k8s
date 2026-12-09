@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,4 +201,62 @@ func TestGenerateJSONEscapesEnvValues(t *testing.T) {
 			assert.Equal(t, value, conf.Plugins[tc.plugin][tc.field])
 		})
 	}
+}
+
+func setFakeProbe(t *testing.T, exitCode string) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(dir+"/grpc-health-probe", []byte("#!/bin/sh\nexit "+exitCode+"\n"), 0o755))
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(dir))
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+}
+
+func runWaitForIPAM(exited <-chan struct{}) <-chan bool {
+	res := make(chan bool, 1)
+	go func() { res <- waitForIPAM(exited) }()
+	return res
+}
+
+func TestWaitForIPAM(t *testing.T) {
+	t.Run("probe succeeds immediately", func(t *testing.T) {
+		setFakeProbe(t, "0")
+		select {
+		case ok := <-runWaitForIPAM(make(chan struct{})):
+			assert.True(t, ok)
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForIPAM did not return")
+		}
+	})
+	t.Run("child exits before ready", func(t *testing.T) {
+		setFakeProbe(t, "1")
+		exited := make(chan struct{})
+		res := runWaitForIPAM(exited)
+		time.Sleep(200 * time.Millisecond)
+		close(exited)
+		select {
+		case ok := <-res:
+			assert.False(t, ok)
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForIPAM kept probing after the child exited")
+		}
+	})
+	t.Run("child already exited", func(t *testing.T) {
+		setFakeProbe(t, "1")
+		exited := make(chan struct{})
+		close(exited)
+		select {
+		case ok := <-runWaitForIPAM(exited):
+			assert.False(t, ok)
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForIPAM did not return")
+		}
+	})
+	t.Run("child exits after ready", func(t *testing.T) {
+		setFakeProbe(t, "0")
+		exited := make(chan struct{})
+		ok := <-runWaitForIPAM(exited)
+		close(exited)
+		assert.True(t, ok)
+	})
 }
