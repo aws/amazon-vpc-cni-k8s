@@ -4716,7 +4716,7 @@ func TestIncreaseDatastorePoolInvalidParameterValueOnENIAllocation(t *testing.T)
 
 			assert.NoError(t, c.increaseDatastorePool(ctx, defaultNetworkCard))
 			assert.Equal(t, tt.wantCooldown, c.inInsufficientCidrCoolingPeriod())
-			assert.Equal(t, tt.wantBackoff, c.poolIncreaseBackoff)
+			assert.Equal(t, tt.wantBackoff, c.poolIncreaseBackoffs[defaultNetworkCard].delay)
 			// The next pool-check tick must not call EC2 again; gomock fails on any unexpected call.
 			assert.NoError(t, c.increaseDatastorePool(ctx, defaultNetworkCard))
 		})
@@ -4733,21 +4733,20 @@ func TestIncreaseDatastorePoolSubnetDiscoveryENISuccessResetsBackoff(t *testing.
 	_ = ds.GetDataStore(defaultNetworkCard).AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), "")
 
 	c := &IPAMContext{
-		awsClient:               m.awsutils,
-		k8sClient:               m.k8sClient,
-		networkClient:           m.network,
-		maxIPsPerENI:            14,
-		maxPrefixesPerENI:       16,
-		maxENI:                  4,
-		warmENITarget:           1,
-		warmPrefixTarget:        1,
-		enablePrefixDelegation:  true,
-		useSubnetDiscovery:      true,
-		primaryIP:               make(map[string]string),
-		unmanagedENI:            []int{0},
-		dataStoreAccess:         ds,
-		poolIncreaseBackoff:     40 * time.Second,
-		lastPoolIncreaseFailure: time.Now().Add(-time.Minute),
+		awsClient:              m.awsutils,
+		k8sClient:              m.k8sClient,
+		networkClient:          m.network,
+		maxIPsPerENI:           14,
+		maxPrefixesPerENI:      16,
+		maxENI:                 4,
+		warmENITarget:          1,
+		warmPrefixTarget:       1,
+		enablePrefixDelegation: true,
+		useSubnetDiscovery:     true,
+		primaryIP:              make(map[string]string),
+		unmanagedENI:           []int{0},
+		dataStoreAccess:        ds,
+		poolIncreaseBackoffs:   map[int]poolIncreaseBackoff{defaultNetworkCard: {lastFailure: time.Now().Add(-time.Minute), delay: 40 * time.Second}},
 	}
 
 	insufficientErr := &smithy.GenericAPIError{Code: INSUFFICIENT_CIDR_BLOCKS, Message: "no free CIDR blocks", Fault: smithy.FaultClient}
@@ -4769,7 +4768,7 @@ func TestIncreaseDatastorePoolSubnetDiscoveryENISuccessResetsBackoff(t *testing.
 
 	assert.NoError(t, c.increaseDatastorePool(ctx, defaultNetworkCard))
 	assert.False(t, c.inInsufficientCidrCoolingPeriod())
-	assert.Equal(t, time.Duration(0), c.poolIncreaseBackoff)
+	assert.Equal(t, time.Duration(0), c.poolIncreaseBackoffs[defaultNetworkCard].delay)
 }
 
 func TestRecordPoolIncreaseResult(t *testing.T) {
@@ -4777,12 +4776,46 @@ func TestRecordPoolIncreaseResult(t *testing.T) {
 	failure := errors.New("ec2 error")
 	var got []time.Duration
 	for range 7 {
-		c.recordPoolIncreaseResult(failure)
-		got = append(got, c.poolIncreaseBackoff)
+		c.recordPoolIncreaseResult(defaultNetworkCard, failure)
+		got = append(got, c.poolIncreaseBackoffs[defaultNetworkCard].delay)
 	}
 	assert.Equal(t, []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 120 * time.Second, 120 * time.Second}, got)
-	assert.True(t, c.inPoolIncreaseBackoff())
+	assert.True(t, c.inPoolIncreaseBackoff(defaultNetworkCard))
 
-	c.recordPoolIncreaseResult(nil)
-	assert.False(t, c.inPoolIncreaseBackoff())
+	c.recordPoolIncreaseResult(defaultNetworkCard, nil)
+	assert.False(t, c.inPoolIncreaseBackoff(defaultNetworkCard))
+}
+
+// A failed increase on one network card must not delay the pool increase on another.
+func TestIncreaseDatastorePoolBackoffIsPerNetworkCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+	ctx := context.Background()
+	const otherCard = 1
+
+	newDataStore := func(networkCard int) *datastore.DataStore {
+		return datastore.NewDataStore(log, datastore.NewTestCheckpoint(datastore.CheckpointData{Version: datastore.CheckpointFormatVersion}), false, networkCard)
+	}
+	c := &IPAMContext{
+		awsClient:       m.awsutils,
+		k8sClient:       m.k8sClient,
+		networkClient:   m.network,
+		maxIPsPerENI:    14,
+		maxENI:          4,
+		warmENITarget:   1,
+		primaryIP:       make(map[string]string),
+		unmanagedENI:    []int{0, 0},
+		dataStoreAccess: &datastore.DataStoreAccess{DataStores: []*datastore.DataStore{newDataStore(defaultNetworkCard), newDataStore(otherCard)}},
+	}
+
+	throttled := &smithy.GenericAPIError{Code: "RequestLimitExceeded", Message: "Request limit exceeded"}
+	m.awsutils.EXPECT().IsTrunkingCompatible().AnyTimes().Return(false)
+	m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", gomock.Any(), otherCard).Times(1).Return("", throttled)
+	// gomock fails the test if this card's call is skipped.
+	m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", gomock.Any(), defaultNetworkCard).Times(1).Return("", throttled)
+
+	assert.NoError(t, c.increaseDatastorePool(ctx, otherCard))
+	assert.NoError(t, c.increaseDatastorePool(ctx, defaultNetworkCard))
+	// The failed card is still in backoff, so it makes no second EC2 call.
+	assert.NoError(t, c.increaseDatastorePool(ctx, otherCard))
 }

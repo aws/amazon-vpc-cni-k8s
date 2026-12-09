@@ -250,8 +250,7 @@ type IPAMContext struct {
 	myNodeName                string
 	enablePrefixDelegation    bool
 	lastInsufficientCidrError time.Time
-	lastPoolIncreaseFailure   time.Time
-	poolIncreaseBackoff       time.Duration
+	poolIncreaseBackoffs      map[int]poolIncreaseBackoff // keyed by network card
 	enableManageUntaggedMode  bool
 	enablePodIPAnnotation     bool
 	maxPods                   int // maximum number of pods that can be scheduled on the node
@@ -419,25 +418,36 @@ func (c *IPAMContext) inInsufficientCidrCoolingPeriod() bool {
 	return time.Since(c.lastInsufficientCidrError) <= insufficientCidrErrorCooldown
 }
 
-// inPoolIncreaseBackoff checks whether a recent failed EC2 call should delay the next pool increase.
-func (c *IPAMContext) inPoolIncreaseBackoff() bool {
-	return time.Since(c.lastPoolIncreaseFailure) < c.poolIncreaseBackoff
+type poolIncreaseBackoff struct {
+	lastFailure time.Time
+	delay       time.Duration
 }
 
-// recordPoolIncreaseResult doubles the backoff after a failure, capped at insufficientCidrErrorCooldown, and clears it on success.
-func (c *IPAMContext) recordPoolIncreaseResult(err error) {
+// inPoolIncreaseBackoff checks whether a recent failed EC2 call on this network card should delay its next pool increase.
+func (c *IPAMContext) inPoolIncreaseBackoff(networkCard int) bool {
+	b := c.poolIncreaseBackoffs[networkCard]
+	return time.Since(b.lastFailure) < b.delay
+}
+
+// recordPoolIncreaseResult doubles the card's backoff after a failure, capped at insufficientCidrErrorCooldown, and clears it on success.
+func (c *IPAMContext) recordPoolIncreaseResult(networkCard int, err error) {
 	if err == nil {
-		c.poolIncreaseBackoff = 0
+		delete(c.poolIncreaseBackoffs, networkCard)
 		return
 	}
-	c.poolIncreaseBackoff = 2 * c.poolIncreaseBackoff
-	if c.poolIncreaseBackoff < ipPoolMonitorInterval {
-		c.poolIncreaseBackoff = ipPoolMonitorInterval
+	if c.poolIncreaseBackoffs == nil {
+		c.poolIncreaseBackoffs = make(map[int]poolIncreaseBackoff)
 	}
-	if c.poolIncreaseBackoff > insufficientCidrErrorCooldown {
-		c.poolIncreaseBackoff = insufficientCidrErrorCooldown
+	b := c.poolIncreaseBackoffs[networkCard]
+	b.delay = 2 * b.delay
+	if b.delay < ipPoolMonitorInterval {
+		b.delay = ipPoolMonitorInterval
 	}
-	c.lastPoolIncreaseFailure = time.Now()
+	if b.delay > insufficientCidrErrorCooldown {
+		b.delay = insufficientCidrErrorCooldown
+	}
+	b.lastFailure = time.Now()
+	c.poolIncreaseBackoffs[networkCard] = b
 }
 
 // New retrieves IP address usage information from Instance MetaData service and Kubelet
@@ -1034,8 +1044,8 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 		log.Debugf("Recently we had InsufficientCidr error hence will wait for %v before retrying", insufficientCidrErrorCooldown)
 		return nil
 	}
-	if c.inPoolIncreaseBackoff() {
-		log.Debugf("Last pool increase failed, waiting %v before retrying", c.poolIncreaseBackoff)
+	if c.inPoolIncreaseBackoff(networkCard) {
+		log.Debugf("Last pool increase on network card %d failed, waiting %v before retrying", networkCard, c.poolIncreaseBackoffs[networkCard].delay)
 		return nil
 	}
 
@@ -1047,7 +1057,7 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 			if c.useSubnetDiscovery && c.hasRoomForEni(networkCard) {
 				allocErr := c.tryAllocateENI(ctx, networkCard)
 				if allocErr == nil {
-					c.recordPoolIncreaseResult(nil)
+					c.recordPoolIncreaseResult(networkCard, nil)
 					c.updateLastNodeIPPoolAction(networkCard)
 					return nil
 				}
@@ -1057,19 +1067,19 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 			c.lastInsufficientCidrError = time.Now()
 			return nil
 		}
-		c.recordPoolIncreaseResult(err)
+		c.recordPoolIncreaseResult(networkCard, err)
 		log.Errorf(err.Error())
 		return err
 	}
 	if increasedPool {
-		c.recordPoolIncreaseResult(nil)
+		c.recordPoolIncreaseResult(networkCard, nil)
 		c.updateLastNodeIPPoolAction(networkCard)
 	} else {
 		// If we did not add any IPs, try to allocate an ENI.
 		if c.hasRoomForEni(networkCard) {
 			err = c.tryAllocateENI(ctx, networkCard)
 			if err == nil || !c.inInsufficientCidrCoolingPeriod() {
-				c.recordPoolIncreaseResult(err)
+				c.recordPoolIncreaseResult(networkCard, err)
 			}
 			if err == nil {
 				c.updateLastNodeIPPoolAction(networkCard)
