@@ -43,6 +43,7 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/retry"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/vpc"
+	"github.com/aws/amazon-vpc-cni-k8s/utils/eksinsight"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 	vpcControllerVpc "github.com/aws/amazon-vpc-resource-controller-k8s/pkg/aws/vpc"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -281,6 +282,10 @@ type EC2InstanceMetadataCache struct {
 
 	awsCfg        aws.Config
 	sagemakerMeta sagemakerMetadata
+
+	// refusals records the subnets EC2 refused for lack of addresses, for the eks_insight
+	// metric. A nil recorder records nothing, which is what a cache built without one does.
+	refusals *eksinsight.Refusals
 }
 
 // sagemakerMetadata holds SageMaker HyperPod state. On HyperPod nodes the ENI attach is
@@ -440,13 +445,14 @@ func (i instrumentedIMDS) GetMetadataWithContext(ctx context.Context, p string) 
 }
 
 // New creates an EC2InstanceMetadataCache
-func New(ctx context.Context, useSubnetDiscovery, useCustomNetworking, disableLeakedENICleanup, v4Enabled, v6Enabled bool) (*EC2InstanceMetadataCache, error) {
+func New(ctx context.Context, useSubnetDiscovery, useCustomNetworking, disableLeakedENICleanup, v4Enabled, v6Enabled bool, refusals *eksinsight.Refusals) (*EC2InstanceMetadataCache, error) {
 	awsconfig, err := awssession.New(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create aws session")
 	}
 	ec2Metadata := ec2metadata.NewFromConfig(awsconfig)
 	cache := &EC2InstanceMetadataCache{}
+	cache.refusals = refusals
 	cache.imds = TypedIMDS{instrumentedIMDS{ec2Metadata}}
 	cache.clusterName = os.Getenv(clusterNameEnvVar)
 	cache.additionalENITags = loadAdditionalENITags()
@@ -1054,7 +1060,7 @@ func (cache *EC2InstanceMetadataCache) awsGetFreeDeviceNumber(ctx context.Contex
 // AllocENI creates an ENI and attaches it to the instance
 // returns: newly created ENI ID
 func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int) (string, error) {
-	eniID, err := cache.createENI(ctx, sg, eniCfgSubnet, numIPs)
+	eniID, err := cache.createENI(ctx, sg, eniCfgSubnet, numIPs, networkCard)
 	if err != nil {
 		return "", errors.Wrap(err, "AllocENI: failed to create ENI")
 	}
@@ -1092,6 +1098,11 @@ func (cache *EC2InstanceMetadataCache) AllocENI(ctx context.Context, sg []*strin
 		}
 		return "", errors.Wrap(err, "AllocENI: unable to change the ENI's attribute")
 	}
+
+	// The card now has the ENI, so nothing it was refused on the way to getting one is still
+	// blocking it. Cleared here rather than on a successful CreateNetworkInterface: an ENI that
+	// is created and then fails to attach is deleted again, leaving the card with nothing.
+	cache.refusals.Cleared(networkCard)
 
 	log.Infof("Successfully created and attached a new ENI %s to instance on network card %d", eniID, networkCard)
 	return eniID, nil
@@ -1232,7 +1243,7 @@ func (cache *EC2InstanceMetadataCache) setConnectionTrackingSettings(config *ec2
 }
 
 // return ENI id, error
-func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int) (string, error) {
+func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*string, eniCfgSubnet string, numIPs int, networkCard int) (string, error) {
 	eniDescription := eniDescriptionPrefix + cache.instanceID
 	tags := cache.createENITags()
 
@@ -1261,6 +1272,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 		if err == nil {
 			return networkInterfaceID, nil
 		}
+		cache.refusals.RefusedCardIf(err, networkCard, eniCfgSubnet)
 	} else {
 		if cache.useSubnetDiscovery {
 			subnetResult, vpcErr := cache.GetVpcSubnets(ctx)
@@ -1281,6 +1293,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 				if err == nil {
 					return networkInterfaceID, nil
 				}
+				cache.refusals.RefusedCardIf(err, networkCard, cache.subnetID)
 			} else {
 				validSubnetsFound := false
 				for _, subnet := range subnetResult {
@@ -1303,6 +1316,8 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 					if err == nil {
 						return networkInterfaceID, nil
 					}
+					// Noted per attempt, since only the last subnet's error is returned.
+					cache.refusals.RefusedCardIf(err, networkCard, *subnet.SubnetId)
 				}
 
 				// If no valid subnets found, return appropriate error
@@ -1325,6 +1340,7 @@ func (cache *EC2InstanceMetadataCache) createENI(ctx context.Context, sg []*stri
 			if err == nil {
 				return networkInterfaceID, nil
 			}
+			cache.refusals.RefusedCardIf(err, networkCard, cache.subnetID)
 		}
 	}
 	return "", errors.Wrap(err, "failed to create network interface")
