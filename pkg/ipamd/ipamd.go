@@ -251,6 +251,7 @@ type IPAMContext struct {
 	myNodeName                string
 	enablePrefixDelegation    bool
 	lastInsufficientCidrError time.Time
+	poolIncreaseBackoffs      map[int]poolIncreaseBackoff // keyed by network card
 	enableManageUntaggedMode  bool
 	enablePodIPAnnotation     bool
 	maxPods                   int // maximum number of pods that can be scheduled on the node
@@ -423,9 +424,47 @@ func containsPrivateIPAddressLimitExceededError(err error) bool {
 	return false
 }
 
+// containsInvalidParameterValueError returns whether EC2 rejected the request as InvalidParameterValue
+func containsInvalidParameterValueError(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidParameterValue"
+}
+
 // inInsufficientCidrCoolingPeriod checks whether IPAMD is in insufficientCidrErrorCooldown
 func (c *IPAMContext) inInsufficientCidrCoolingPeriod() bool {
 	return time.Since(c.lastInsufficientCidrError) <= insufficientCidrErrorCooldown
+}
+
+type poolIncreaseBackoff struct {
+	lastFailure time.Time
+	delay       time.Duration
+}
+
+// inPoolIncreaseBackoff checks whether a recent failed EC2 call on this network card should delay its next pool increase.
+func (c *IPAMContext) inPoolIncreaseBackoff(networkCard int) bool {
+	b := c.poolIncreaseBackoffs[networkCard]
+	return time.Since(b.lastFailure) < b.delay
+}
+
+// recordPoolIncreaseResult doubles the card's backoff after a failure, capped at insufficientCidrErrorCooldown, and clears it on success.
+func (c *IPAMContext) recordPoolIncreaseResult(networkCard int, err error) {
+	if err == nil {
+		delete(c.poolIncreaseBackoffs, networkCard)
+		return
+	}
+	if c.poolIncreaseBackoffs == nil {
+		c.poolIncreaseBackoffs = make(map[int]poolIncreaseBackoff)
+	}
+	b := c.poolIncreaseBackoffs[networkCard]
+	b.delay = 2 * b.delay
+	if b.delay < ipPoolMonitorInterval {
+		b.delay = ipPoolMonitorInterval
+	}
+	if b.delay > insufficientCidrErrorCooldown {
+		b.delay = insufficientCidrErrorCooldown
+	}
+	b.lastFailure = time.Now()
+	c.poolIncreaseBackoffs[networkCard] = b
 }
 
 // New retrieves IP address usage information from Instance MetaData service and Kubelet
@@ -1026,6 +1065,10 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 		log.Debugf("Recently we had InsufficientCidr error hence will wait for %v before retrying", insufficientCidrErrorCooldown)
 		return nil
 	}
+	if c.inPoolIncreaseBackoff(networkCard) {
+		log.Debugf("Last pool increase on network card %d failed, waiting %v before retrying", networkCard, c.poolIncreaseBackoffs[networkCard].delay)
+		return nil
+	}
 
 	increasedPool, err := c.tryAssignCidrs(ctx, networkCard)
 	if err != nil {
@@ -1035,6 +1078,7 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 			if c.useSubnetDiscovery && c.hasRoomForEni(networkCard) {
 				allocErr := c.tryAllocateENI(ctx, networkCard)
 				if allocErr == nil {
+					c.recordPoolIncreaseResult(networkCard, nil)
 					c.updateLastNodeIPPoolAction(networkCard)
 					return nil
 				}
@@ -1044,15 +1088,21 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 			c.lastInsufficientCidrError = time.Now()
 			return nil
 		}
+		c.recordPoolIncreaseResult(networkCard, err)
 		log.Errorf(err.Error())
 		return err
 	}
 	if increasedPool {
+		c.recordPoolIncreaseResult(networkCard, nil)
 		c.updateLastNodeIPPoolAction(networkCard)
 	} else {
 		// If we did not add any IPs, try to allocate an ENI.
 		if c.hasRoomForEni(networkCard) {
-			if err = c.tryAllocateENI(ctx, networkCard); err == nil {
+			err = c.tryAllocateENI(ctx, networkCard)
+			if err == nil || !c.inInsufficientCidrCoolingPeriod() {
+				c.recordPoolIncreaseResult(networkCard, err)
+			}
+			if err == nil {
 				c.updateLastNodeIPPoolAction(networkCard)
 			} else {
 				// Note that no error is returned if ENI allocation fails. This is because ENI allocation failure should not cause node to be "NotReady".
@@ -1130,7 +1180,8 @@ func (c *IPAMContext) tryAllocateENI(ctx context.Context, networkCard int) error
 			log.Errorf("Failed to increase pool size due to not able to allocate ENI %v", err)
 			ipamdErrInc("increaseIPPoolAllocENI")
 			log.Warnf("Failed to allocate %d IP addresses on an ENI: %v", resourcesToAllocate, err)
-			if containsInsufficientCIDRsOrSubnetIPs(err) {
+			// With prefix delegation EC2 reports an exhausted subnet as InvalidParameterValue
+			if containsInsufficientCIDRsOrSubnetIPs(err) || (c.enablePrefixDelegation && containsInvalidParameterValueError(err)) {
 				ipamdErrInc("increaseIPPoolAllocIPAddressesFailed")
 				log.Errorf("Unable to attach IPs/Prefixes for the ENI, subnet doesn't seem to have enough IPs/Prefixes. Consider using new subnet or carve a reserved range using create-subnet-cidr-reservation")
 				c.lastInsufficientCidrError = time.Now()
