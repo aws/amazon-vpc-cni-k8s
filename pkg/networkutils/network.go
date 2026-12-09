@@ -21,8 +21,11 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -159,6 +162,9 @@ type NetworkAPIs interface {
 	// SetupENINetwork performs ENI level network configuration. Not needed on the primary ENI
 	SetupENINetwork(eniIP string, eniMAC string, networkCard int, eniSubnetCIDR string, maxENIPerNIC int, isTrunkENI bool, routeTableID int, isRuleConfigured bool) error
 	UpdateHostSNATRules(vpcCIDRs []string, primaryMAC string, primaryAddr *net.IP, v6Enabled bool) error
+	// SetSNATExcludedMACs sets the interfaces (by MAC) whose outbound traffic is never SNATed. It returns true if the
+	// set of host interface names changed, in which case UpdateHostSNATRules must be called to apply it.
+	SetSNATExcludedMACs(macs []string) bool
 	CleanUpStaleAWSChains(v4Enabled, v6Enabled bool) error
 	UseExternalSNAT() bool
 	GetExcludeSNATCIDRs() []string
@@ -182,6 +188,9 @@ type linuxNetwork struct {
 	mtu                    int
 	vethPrefix             string
 	podSGEnforcingMode     sgpp.EnforcingMode
+	// excludeSNATMACIfaces holds the host interface names resolved from the MACs given to SetSNATExcludedMACs
+	excludeSNATMACIfaces []string
+	excludeSNATMACMutex  sync.Mutex
 
 	netLink     netlinkwrapper.NetLink
 	ns          nswrapper.NS
@@ -535,6 +544,26 @@ func (n *linuxNetwork) buildIptablesSNATRules(vpcCIDRs []string, primaryAddr *ne
 		})
 	}
 
+	// Exclude traffic leaving through the configured interfaces from SNAT
+	n.excludeSNATMACMutex.Lock()
+	excludedIfaces := append([]string{}, n.excludeSNATMACIfaces...)
+	n.excludeSNATMACMutex.Unlock()
+	seenIfaces := map[string]bool{primaryIntf: true}
+	for _, iface := range excludedIfaces {
+		if seenIfaces[iface] {
+			continue
+		}
+		seenIfaces[iface] = true
+		log.Debugf("Setup Host Network: iptables -A %s -o %s -m comment --comment AWS SNAT CHAIN EXCLUSION -t nat -j RETURN", chain, iface)
+		iptableRules = append(iptableRules, iptablesRule{
+			name:        chain,
+			shouldExist: !n.useExternalSNAT,
+			table:       "nat",
+			chain:       chain,
+			rule:        []string{"-o", iface, "-m", "comment", "--comment", "AWS SNAT CHAIN EXCLUSION", "-j", "RETURN"},
+		})
+	}
+
 	// Prepare the Desired Rule for SNAT Rule for non-pod ENIs
 	snatRule := []string{"!", "-o", "vlan+",
 		"-m", "comment", "--comment", "AWS, SNAT",
@@ -798,6 +827,36 @@ func (n *linuxNetwork) GetExcludeSNATCIDRs() []string {
 // GetExternalServiceCIDRs return a list of CIDRs that should always be routed to via main routing table.
 func (n *linuxNetwork) GetExternalServiceCIDRs() []string {
 	return parseCIDRString(envExternalServiceCIDRs)
+}
+
+// SetSNATExcludedMACs resolves macs to host interface names, which may not exist yet for interfaces that are still
+// being hotplugged, and returns true if the resulting set differs from the one previously set.
+func (n *linuxNetwork) SetSNATExcludedMACs(macs []string) bool {
+	var names []string
+	if len(macs) > 0 {
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			log.Errorf("Failed to read all interfaces: %v", err)
+			return false
+		}
+		for _, intf := range interfaces {
+			for _, mac := range macs {
+				if strings.EqualFold(mac, intf.HardwareAddr.String()) {
+					names = append(names, intf.Name)
+				}
+			}
+		}
+		sort.Strings(names)
+	}
+
+	n.excludeSNATMACMutex.Lock()
+	defer n.excludeSNATMACMutex.Unlock()
+	if slices.Equal(names, n.excludeSNATMACIfaces) {
+		return false
+	}
+	log.Infof("Interfaces excluded from SNAT changed from %v to %v", n.excludeSNATMACIfaces, names)
+	n.excludeSNATMACIfaces = names
+	return true
 }
 
 func parseCIDRString(envVar string) []string {
