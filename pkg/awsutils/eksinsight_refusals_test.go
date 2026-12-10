@@ -341,7 +341,7 @@ func TestAllocENIClearsTheCardOnceTheENIIsAttached(t *testing.T) {
 		refusals:            refusals,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, eniConfigSubnet, 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, eniConfigSubnet, 5, 0, nil)
 	require.NoError(t, err)
 	assert.Empty(t, refusals.Recent(0))
 }
@@ -372,7 +372,7 @@ func TestAFailedAttachLeavesTheCardsRefusals(t *testing.T) {
 		refusals:            refusals,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, eniConfigSubnet, 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, eniConfigSubnet, 5, 0, nil)
 	require.Error(t, err)
 	assert.Equal(t, []string{eniConfigSubnet}, refusals.Recent(0),
 		"the ENI was deleted again, so the subnet is still what blocks this card")

@@ -737,7 +737,7 @@ func assertAllocationExternalCalls(shouldCall bool, useENIConfig bool, m *testMo
 	m.awsutils.EXPECT().IsTrunkingCompatible().Times(callCount).Return(eniTrunking)
 
 	if useENIConfig {
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), sg, podENIConfig.Subnet, 14, 0).Times(callCount).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), sg, podENIConfig.Subnet, 14, 0, gomock.Any()).Times(callCount).Return(eni2, nil)
 	} else if subnetDiscovery {
 		m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), primaryENIid, 14).Times(callCount).Return(nil, &smithy.GenericAPIError{
 			Code:    "InsufficientFreeAddressesInSubnet",
@@ -749,9 +749,9 @@ func assertAllocationExternalCalls(shouldCall bool, useENIConfig bool, m *testMo
 			Message: originalErr.Error(),
 			Fault:   smithy.FaultUnknown,
 		})
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 14, 0).Times(callCount).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 14, 0, gomock.Any()).Times(callCount).Return(eni2, nil)
 	} else {
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 14, 0).Times(callCount).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 14, 0, gomock.Any()).Times(callCount).Return(eni2, nil)
 	}
 	m.awsutils.EXPECT().GetPrimaryENI().AnyTimes().Return(primaryENIid)
 	m.awsutils.EXPECT().WaitForENIAndIPsAttached(secENIid, 14).Times(callCount).Return(eniMetadata[1], nil)
@@ -845,7 +845,7 @@ func testIncreasePrefixPool(t *testing.T, useENIConfig, subnetDiscovery bool, en
 	m.awsutils.EXPECT().IsTrunkingCompatible().Return(eniTrunking)
 
 	if useENIConfig {
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), sg, podENIConfig.Subnet, 1, defaultNetworkCard).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), sg, podENIConfig.Subnet, 1, defaultNetworkCard, gomock.Any()).Return(eni2, nil)
 	} else if subnetDiscovery {
 		m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), primaryENIid, 1).Return(nil, &smithy.GenericAPIError{
 			Code:    "InsufficientFreeAddressesInSubnet",
@@ -857,9 +857,9 @@ func testIncreasePrefixPool(t *testing.T, useENIConfig, subnetDiscovery bool, en
 			Message: originalErr.Error(),
 			Fault:   smithy.FaultUnknown,
 		})
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard, gomock.Any()).Return(eni2, nil)
 	} else {
-		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard).Return(eni2, nil)
+		m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard, gomock.Any()).Return(eni2, nil)
 	}
 
 	eniMetadata := []awsutils.ENIMetadata{
@@ -1108,7 +1108,7 @@ func TestTryAddIPToENI(t *testing.T) {
 	mockContext.dataStoreAccess = testDatastore()
 
 	m.awsutils.EXPECT().IsTrunkingCompatible().Return(true)
-	m.awsutils.EXPECT().AllocENI(context.Background(), nil, "", warmIPTarget, defaultNetworkCard).Return(secENIid, nil)
+	m.awsutils.EXPECT().AllocENI(context.Background(), nil, "", warmIPTarget, defaultNetworkCard, gomock.Any()).Return(secENIid, nil)
 	eniMetadata := []awsutils.ENIMetadata{
 		{
 			ENIID:          primaryENIid,
@@ -1157,6 +1157,21 @@ func TestTryAddIPToENI(t *testing.T) {
 	}
 	m.k8sClient.Create(ctx, &fakeNode)
 	mockContext.increaseDatastorePool(ctx, defaultNetworkCard)
+}
+
+// TestTryAllocateENIPassesAdoptedENIs checks that tryAllocateENI tells AllocENI which ENIs are already in the
+// datastore, so AllocENI can wait for an ENI it created earlier instead of creating another (issue #3985).
+func TestTryAllocateENIPassesAdoptedENIs(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := &IPAMContext{awsClient: m.awsutils, maxIPsPerENI: 14, dataStoreAccess: testDatastore()}
+	assert.NoError(t, c.dataStoreAccess.GetDataStore(defaultNetworkCard).AddENI(primaryENIid, primaryDevice, true, false, false, 0, "subnet-1"))
+
+	m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 14, defaultNetworkCard, []string{primaryENIid}).
+		Return("", errors.New("ENI still pending"))
+
+	assert.Error(t, c.tryAllocateENI(context.Background(), defaultNetworkCard))
 }
 
 func TestNodeIPPoolReconcile(t *testing.T) {
@@ -2841,7 +2856,7 @@ func TestPodENIErrInc(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Mock AWS API error
-	m.awsutils.EXPECT().AllocENI(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+	m.awsutils.EXPECT().AllocENI(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return("", errors.New("API error")).Times(2) // Expect 2 calls
 
 	// Test case 1: First error
@@ -2872,7 +2887,7 @@ func TestPodENIErrInc(t *testing.T) {
 
 func (c *IPAMContext) tryAssignPodENI(ctx context.Context, pod *corev1.Pod, fnName string) error {
 	// Mock implementation for the test
-	_, err := c.awsClient.AllocENI(context.Background(), nil, "", 0, defaultNetworkCard)
+	_, err := c.awsClient.AllocENI(context.Background(), nil, "", 0, defaultNetworkCard, nil)
 	if err != nil {
 		prometheusmetrics.PodENIErr.With(prometheus.Labels{"fn": fnName}).Inc()
 		return err
@@ -3791,7 +3806,7 @@ func TestNodeInit_IPv6_PrimaryENIExcluded(t *testing.T) {
 	m.awsutils.EXPECT().IsSubnetExcluded(gomock.Any(), "subnet-excluded").Return(true, nil).AnyTimes()
 
 	// Expect ENI allocation since primary is excluded
-	m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard).Return(secENIid, nil).AnyTimes()
+	m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", 1, defaultNetworkCard, gomock.Any()).Return(secENIid, nil).AnyTimes()
 
 	secEniMetadata := awsutils.ENIMetadata{
 		ENIID:        secENIid,
@@ -4454,7 +4469,7 @@ func TestIncreaseDatastorePoolSubnetDiscoveryENIFailureStartsCooldown(t *testing
 			insufficientErr := &smithy.GenericAPIError{Code: INSUFFICIENT_CIDR_BLOCKS, Message: "no free CIDR blocks", Fault: smithy.FaultClient}
 			m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), primaryENIid, tt.firstAllocCount).Return(nil, insufficientErr)
 			m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), primaryENIid, 1).Return(nil, insufficientErr)
-			m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", tt.eniAllocCount, defaultNetworkCard).Return("", &smithy.GenericAPIError{
+			m.awsutils.EXPECT().AllocENI(gomock.Any(), nil, "", tt.eniAllocCount, defaultNetworkCard, gomock.Any()).Return("", &smithy.GenericAPIError{
 				Code:    "InvalidParameterValue",
 				Message: "There aren't sufficient free Ipv4 addresses or prefixes",
 				Fault:   smithy.FaultClient,

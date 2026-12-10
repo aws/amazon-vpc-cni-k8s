@@ -1129,7 +1129,14 @@ func (c *IPAMContext) tryAllocateENI(ctx context.Context, networkCard int) error
 
 	resourcesToAllocate := c.GetENIResourcesToAllocate(networkCard)
 	if resourcesToAllocate > 0 {
-		eni, err := c.awsClient.AllocENI(ctx, securityGroups, eniCfgSubnet, resourcesToAllocate, networkCard)
+		// Pass the ENIs already in the datastore so AllocENI can tell when an ENI it created earlier
+		// is still waiting to be added, and not create another one meanwhile.
+		eniInfos := c.dataStoreAccess.GetDataStore(networkCard).GetENIInfos()
+		adoptedENIs := make([]string, 0, len(eniInfos.ENIs))
+		for eniID := range eniInfos.ENIs {
+			adoptedENIs = append(adoptedENIs, eniID)
+		}
+		eni, err := c.awsClient.AllocENI(ctx, securityGroups, eniCfgSubnet, resourcesToAllocate, networkCard, adoptedENIs)
 		if err != nil {
 			log.Errorf("Failed to increase pool size due to not able to allocate ENI %v", err)
 			ipamdErrInc("increaseIPPoolAllocENI")
