@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/awsutils"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/ipamd/datastore"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/networkutils"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/vpc"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -62,9 +63,11 @@ func TestNodeInitTagFailureIsNotFatal(t *testing.T) {
 			for _, id := range tc.failENIs {
 				fail[id] = true
 			}
+			var tagged []string
 			m.awsutils.EXPECT().TagENI(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, id string, _ map[string]string) error {
 					assert.NotEqual(t, tc.trunk, id, "trunk ENI must not be tagged")
+					tagged = append(tagged, id)
 					if fail[id] {
 						return errThrottled
 					}
@@ -126,6 +129,13 @@ func TestNodeInitTagFailureIsNotFatal(t *testing.T) {
 			}
 			assert.ElementsMatch(t, tc.wantPending, pending)
 			assert.Equal(t, 2, len(mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard).GetENIInfos().ENIs))
+
+			// the next reconcile retries exactly the ENIs that failed at init
+			tagged, fail = nil, map[string]bool{}
+			m.awsutils.EXPECT().GetAttachedENIs().Return([]awsutils.ENIMetadata{eni1, eni2}, nil)
+			mockContext.nodeIPPoolReconcile(ctx, 0)
+			assert.ElementsMatch(t, tc.wantPending, tagged)
+			assert.Empty(t, mockContext.eniTagPending)
 		})
 	}
 }
@@ -185,6 +195,88 @@ func TestNodeIPPoolReconcileRetriesPendingTags(t *testing.T) {
 			mockContext.nodeIPPoolReconcile(ctx, 0)
 			assert.Equal(t, tc.wantPending, len(mockContext.eniTagPending) == 1)
 			assert.Equal(t, 1, len(mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard).GetENIInfos().ENIs))
+		})
+	}
+}
+
+func TestNodeIPPoolReconcilePendingTagSkipsAndCleanup(t *testing.T) {
+	pendingTags := awsutils.TagMap{"k": "v"}
+	freshTags := awsutils.TagMap{"fresh": "1"}
+	tests := []struct {
+		name         string
+		trunk        bool
+		disable      bool
+		notInStore   bool
+		detached     bool
+		notPending   bool
+		wantTags     awsutils.TagMap
+		wantTagCalls int
+		wantENIs     int
+	}{
+		{name: "secondary ENI in the datastore is retried", wantTags: pendingTags, wantTagCalls: 1, wantENIs: 2},
+		{name: "trunk ENI is dropped without tagging", trunk: true, wantENIs: 2},
+		{name: "provisioning disabled drops it without tagging", disable: true, wantENIs: 2},
+		{name: "detached ENI is dropped without tagging", detached: true, wantENIs: 1},
+		{name: "ENI added by reconcile is tagged once and not retried", notInStore: true, wantTags: freshTags, wantTagCalls: 1, wantENIs: 2},
+		{name: "nothing pending makes no tag call", notPending: true, wantENIs: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setup(t)
+			defer m.ctrl.Finish()
+			ctx := context.Background()
+
+			mockContext := &IPAMContext{
+				awsClient:              m.awsutils,
+				networkClient:          m.network,
+				primaryIP:              make(map[string]string),
+				maxENI:                 4,
+				numNetworkCards:        1,
+				dataStoreAccess:        testDatastore(),
+				disableENIProvisioning: tc.disable,
+			}
+			mockContext.enableManageUntaggedMode = true
+			ds := mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard)
+			assert.NoError(t, ds.AddENI(primaryENIid, primaryDevice, true, false, false, networkutils.CalculateRouteTableId(primaryDevice, 0), ""))
+			if !tc.notInStore {
+				assert.NoError(t, ds.AddENI(secENIid, secDevice, false, tc.trunk, false, networkutils.CalculateRouteTableId(secDevice, 0), ""))
+			}
+			if !tc.notPending {
+				mockContext.eniTagPending = map[string]awsutils.TagMap{secENIid: pendingTags}
+			}
+
+			primary, secondary := getPrimaryENIMetadata(), getSecondaryENIMetadata()
+			attached := []awsutils.ENIMetadata{primary, secondary}
+			if tc.detached {
+				attached = attached[:1]
+			}
+			m.awsutils.EXPECT().GetAttachedENIs().Return(attached, nil)
+			m.awsutils.EXPECT().GetPrimaryENI().AnyTimes().Return(primaryENIid)
+			m.awsutils.EXPECT().IsUnmanagedENI(gomock.Any()).AnyTimes().Return(false)
+			m.awsutils.EXPECT().IsUnmanagedNIC(gomock.Any()).AnyTimes().Return(false)
+			m.awsutils.EXPECT().IsEfaOnlyENI(gomock.Any(), gomock.Any()).AnyTimes().Return(false)
+			m.awsutils.EXPECT().SetUnmanagedNetworkCards(gomock.Any()).AnyTimes()
+			m.awsutils.EXPECT().SetUnmanagedENIs(gomock.Any()).AnyTimes()
+			m.awsutils.EXPECT().GetIPv4sFromEC2(gomock.Any(), primaryENIid).AnyTimes().Return(primary.IPv4Addresses, nil)
+			m.awsutils.EXPECT().GetIPv4sFromEC2(gomock.Any(), secENIid).AnyTimes().Return(secondary.IPv4Addresses, nil)
+			m.network.EXPECT().GetRouteTableNumberForENI(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).AnyTimes()
+			m.network.EXPECT().SetupENINetwork(gomock.Any(), secMAC, defaultNetworkCard, secSubnet, maxENIPerNIC, gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			if tc.notInStore {
+				m.awsutils.EXPECT().DescribeAllENIs(gomock.Any()).Return(awsutils.DescribeAllENIsResult{
+					ENIMetadata:             attached,
+					TagMap:                  map[string]awsutils.TagMap{secENIid: freshTags},
+					EFAENIs:                 map[string]bool{},
+					EFAOnlyENIByNetworkCard: []string{""},
+					ENIsByNetworkCard:       [][]string{defaultNetworkCard: {primaryENIid, secENIid}},
+				}, nil)
+			}
+			// gomock fails the test on any other TagENI call, including one for the primary ENI.
+			m.awsutils.EXPECT().TagENI(gomock.Any(), secENIid, tc.wantTags).Return(nil).Times(tc.wantTagCalls)
+
+			mockContext.nodeIPPoolReconcile(ctx, 0)
+
+			assert.Empty(t, mockContext.eniTagPending)
+			assert.Equal(t, tc.wantENIs, len(ds.GetENIInfos().ENIs))
 		})
 	}
 }

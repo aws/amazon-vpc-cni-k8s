@@ -1800,6 +1800,7 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 					ipamdErrInc("eniReconcileAdd")
 					continue
 				}
+				delete(c.eniTagPending, attachedENI.ENIID)
 			}
 
 			// Add new ENI
