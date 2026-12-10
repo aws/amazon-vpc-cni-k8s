@@ -5351,3 +5351,55 @@ func TestSecondaryCardReportsOverInPrefixesNotAddresses(t *testing.T) {
 		assert.True(t, c.isDatastorePoolTooHigh(stats, 1))
 	})
 }
+
+func TestSecondaryCardDecreaseDoesNotReleaseItsLastPrefix(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	m.awsutils.EXPECT().DeallocPrefixAddresses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	m.awsutils.EXPECT().DeallocIPAddresses(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	t.Run("the only prefix on the card is held, not released", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		c.reconcileCooldownCache.cache = make(map[string]time.Time)
+		ds := addPrefixesToCard(t, c, 1, prefix01)
+
+		before := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 1, before.TotalPrefixes)
+		assert.Equal(t, 0, before.AssignedIPs)
+		assert.Equal(t, 1, ds.GetFreeablePrefixes(),
+			"the card has to hold one releasable prefix going in, or it surviving the sweep says nothing about the gate")
+
+		c.tryUnassignCidrsFromAll(context.Background(), 1)
+
+		after := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 1, after.TotalPrefixes,
+			"tryUnassignCidrsFromAll consumes over as a count of freeable CIDRs, so an over returned as 15 raw addresses releases the only prefix on a secondary card and leaves it with zero addresses, below its own MINIMUM_IP_TARGET of 1, after which the card allocates and releases one prefix in a loop")
+		assert.Equal(t, 16, after.TotalIPs,
+			"under prefix delegation the one address this card is required to keep warm can only be held by holding the whole /28")
+	})
+
+	t.Run("a free prefix beside a used one is still released", func(t *testing.T) {
+		c := secondaryCardPrefixContext(m)
+		c.reconcileCooldownCache.cache = make(map[string]time.Time)
+		ds := addPrefixesToCard(t, c, 1, prefix01, prefix02)
+		_, _, _, err := ds.AssignPodIPv4Address(
+			datastore.IPAMKey{NetworkName: "net0", ContainerID: "sandbox-1", IfName: "eth0"},
+			datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "pod-1"})
+		assert.NoError(t, err)
+
+		before := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 2, before.TotalPrefixes)
+		assert.Equal(t, 1, before.AssignedIPs)
+		assert.Equal(t, 1, ds.GetFreeablePrefixes(),
+			"one pod on one of two prefixes has to leave exactly one prefix releasable, or this case passes with the release path never running")
+
+		c.tryUnassignCidrsFromAll(context.Background(), 1)
+
+		after := ds.GetIPStats(ipV4AddrFamily)
+		assert.Equal(t, 1, after.TotalPrefixes,
+			"a second prefix on a secondary card is real surplus and still has to go, which is what proves the case above survives on the prefix-count gate rather than on a release path that is inert in this harness")
+		assert.Equal(t, 1, after.AssignedIPs,
+			"the used prefix is the survivor, so the sweep took the free prefix and not the one carrying the pod")
+	})
+}
