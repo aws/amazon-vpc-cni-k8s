@@ -247,6 +247,7 @@ type IPAMContext struct {
 	reconcileCooldownCache    ReconcileCooldownCache
 	terminating               int32 // Flag to warn that the pod is about to shut down.
 	disableENIProvisioning    bool
+	eniTagPending             map[string]awsutils.TagMap // ENIs whose tagging failed at init, retried by nodeIPPoolReconcile
 	enablePodENI              bool
 	myNodeName                string
 	enablePrefixDelegation    bool
@@ -601,7 +602,12 @@ func (c *IPAMContext) nodeInit(ctx context.Context) error {
 		isEFAENI := metadataResult.EFAENIs[eni.ENIID]
 		if !isTrunkENI && !c.disableENIProvisioning {
 			if err := c.awsClient.TagENI(ctx, eni.ENIID, metadataResult.TagMap[eni.ENIID]); err != nil {
-				return errors.Wrapf(err, "ipamd init: failed to tag managed ENI %v", eni.ENIID)
+				log.Errorf("ipamd init: failed to tag managed ENI %v, will retry in reconcile: %v", eni.ENIID, err)
+				ipamdErrInc("eniTagFailedAtInit")
+				if c.eniTagPending == nil {
+					c.eniTagPending = make(map[string]awsutils.TagMap)
+				}
+				c.eniTagPending[eni.ENIID] = metadataResult.TagMap[eni.ENIID]
 			}
 		}
 
@@ -1763,6 +1769,16 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 		for _, attachedENI := range attachedENIs {
 			eniIPPool, eniPrefixPool, err := ds.GetENICIDRs(attachedENI.ENIID)
 			if err == nil {
+				if tags, pending := c.eniTagPending[attachedENI.ENIID]; pending {
+					if attachedENI.ENIID == trunkENI || c.disableENIProvisioning {
+						delete(c.eniTagPending, attachedENI.ENIID)
+					} else if err := c.awsClient.TagENI(ctx, attachedENI.ENIID, tags); err != nil {
+						log.Errorf("IP pool reconcile: failed to tag managed ENI %v: %v", attachedENI.ENIID, err)
+						ipamdErrInc("eniReconcileTag")
+					} else {
+						delete(c.eniTagPending, attachedENI.ENIID)
+					}
+				}
 				// If the attached ENI is in the data store
 				log.Debugf("Reconcile existing ENI %s IP pool", attachedENI.ENIID)
 				// Reconcile IP pool
@@ -1784,6 +1800,7 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 					ipamdErrInc("eniReconcileAdd")
 					continue
 				}
+				delete(c.eniTagPending, attachedENI.ENIID)
 			}
 
 			// Add new ENI
@@ -1811,6 +1828,7 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 			}
 
 			delete(c.primaryIP, eni)
+			delete(c.eniTagPending, eni)
 			prometheusmetrics.ReconcileCnt.With(prometheus.Labels{"fn": "eniReconcileDel"}).Inc()
 		}
 
