@@ -305,6 +305,87 @@ func TestGetAttachedENIs(t *testing.T) {
 	}
 }
 
+// TestGetAttachedENIsSkipsNonENIInterfaces verifies that an interface with no interface-id in IMDS, and no ENI with
+// its MAC attached to the instance in EC2, is skipped instead of failing the whole call.
+func TestGetAttachedENIsSkipsNonENIInterfaces(t *testing.T) {
+	const nonENIMAC = "02:04:a0:bb:44:89"
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	mockMetadata := testMetadata(map[string]interface{}{
+		metadataMACPath:                                primaryMAC + " " + eni2MAC + " " + nonENIMAC,
+		metadataMACPath + eni2MAC:                      imdsMACFields,
+		metadataMACPath + eni2MAC + metadataDeviceNum:  eni2Device,
+		metadataMACPath + eni2MAC + metadataInterface:  eni2ID,
+		metadataMACPath + eni2MAC + metadataSubnetCIDR: subnetCIDR,
+		metadataMACPath + eni2MAC + metadataSubnetID:   subnetID,
+		metadataMACPath + eni2MAC + metadataIPv4s:      eni2PrivateIP,
+		metadataMACPath + nonENIMAC:                    "device-number",
+	})
+	mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).
+		Return(&ec2.DescribeNetworkInterfacesOutput{}, nil)
+
+	cache := &EC2InstanceMetadataCache{imds: TypedIMDS{mockMetadata}, ec2SVC: mockEC2, instanceID: instanceID}
+	enis, err := cache.GetAttachedENIs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, 2, len(enis))
+		for _, eni := range enis {
+			assert.NotEqual(t, nonENIMAC, eni.MAC)
+		}
+	}
+}
+
+// TestGetNonENIInterfaceMACs verifies that only interfaces that have no interface-id in IMDS and no ENI in EC2 are
+// returned.
+func TestGetNonENIInterfaceMACs(t *testing.T) {
+	const nonENIMAC1 = "02:04:a0:bb:44:89"
+	const nonENIMAC2 = "02:04:a0:bb:44:90"
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	mockMetadata := testMetadata(map[string]interface{}{
+		metadataMACPath: primaryMAC + " " + eni2MAC + " " + nonENIMAC1 + " " + nonENIMAC2,
+		metadataMACPath + primaryMAC + metadataInterface: primaryeniID,
+		metadataMACPath + eni2MAC + metadataInterface:    eni2ID,
+	})
+	mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).
+		Return(&ec2.DescribeNetworkInterfacesOutput{}, nil).Times(2)
+
+	cache := &EC2InstanceMetadataCache{imds: TypedIMDS{mockMetadata}, ec2SVC: mockEC2, instanceID: instanceID}
+	macs, err := cache.GetNonENIInterfaceMACs()
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{nonENIMAC1, nonENIMAC2}, macs)
+	}
+}
+
+// TestGetAttachedENIsMissingInterfaceIDOfRealENIIsAnError verifies that a missing interface-id on an interface that
+// EC2 lists as an ENI of the instance still fails, so a transient IMDS 404 on a real ENI is not treated as detached.
+// The same applies if EC2 cannot be queried.
+func TestGetAttachedENIsMissingInterfaceIDOfRealENIIsAnError(t *testing.T) {
+	for name, describe := range map[string]func(*mock_ec2wrapper.MockEC2){
+		"ENI listed by EC2": func(m *mock_ec2wrapper.MockEC2) {
+			m.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(&ec2.DescribeNetworkInterfacesOutput{
+				NetworkInterfaces: []ec2types.NetworkInterface{{NetworkInterfaceId: aws.String(eni2ID)}},
+			}, nil)
+		},
+		"EC2 lookup fails": func(m *mock_ec2wrapper.MockEC2) {
+			m.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any()).Return(nil, errors.New("throttled"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl, mockEC2 := setup(t)
+			defer ctrl.Finish()
+			mockMetadata := testMetadata(map[string]interface{}{
+				metadataMACPath:           primaryMAC + " " + eni2MAC,
+				metadataMACPath + eni2MAC: imdsMACFields,
+			})
+			describe(mockEC2)
+
+			cache := &EC2InstanceMetadataCache{imds: TypedIMDS{mockMetadata}, ec2SVC: mockEC2, instanceID: instanceID}
+			_, err := cache.GetAttachedENIs()
+			assert.Error(t, err)
+		})
+	}
+}
+
 // TestGetAttachedENIsHyperPodPrimaryDevice verifies that on HyperPod, where the service-owned ENI at device 0 is not
 // visible in IMDS and the primary ENI is at device 1, the primary ENI is still treated as device 0.
 func TestGetAttachedENIsHyperPodPrimaryDevice(t *testing.T) {
