@@ -50,6 +50,7 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/eventrecorder"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
 	"github.com/aws/amazon-vpc-cni-k8s/utils"
+	"github.com/aws/amazon-vpc-cni-k8s/utils/eksinsight"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 	rcv1alpha1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 )
@@ -258,6 +259,15 @@ type IPAMContext struct {
 	networkPolicyMode         string
 	enableMultiNICSupport     bool
 	withApiServer             bool
+	// eksRefusals records the subnets EC2 refused. The pool top-up path here and createENI in
+	// awsutils both write to it, and a failed pod ADD reads it. eksInsights holds what that
+	// ADD decides to report, and is the collector the metrics endpoint registers. Tests build
+	// their own on a clock they control.
+	eksInsights *eksinsight.Registry
+	eksRefusals *eksinsight.Refusals
+	// ipCooldown is IP_COOLDOWN_PERIOD, read once because a datastore never changes it. The
+	// eks_insight hold-down is derived from it on a path that must not take the datastore lock.
+	ipCooldown time.Duration
 }
 
 type kubeletConfig struct {
@@ -306,6 +316,10 @@ func (c *IPAMContext) initHyperPod(ctx context.Context, providerID string) error
 	if c.awsClient.IsHyperPod() && c.enableMultiNICSupport {
 		log.Warnf("%s is not supported on HyperPod nodes, only network card %d will be managed", envEnableMultiNICSupport, DefaultNetworkCardIndex)
 		c.enableMultiNICSupport = false
+	}
+	if c.awsClient.IsHyperPod() && c.useSubnetDiscovery {
+		log.Warnf("%s is not supported on HyperPod nodes, ENIs will be created in the node's subnet", envSubnetDiscovery)
+		c.useSubnetDiscovery = false
 	}
 	return nil
 }
@@ -378,9 +392,16 @@ func (r *ReconcileCooldownCache) RecentlyFreed(cidr string) (found, recentlyFree
 	return false, false
 }
 
-func prometheusRegister() {
+// registerEksInsight and registerPrometheus are indirected so a test can stub both.
+var (
+	registerEksInsight = prometheusmetrics.RegisterEksInsight
+	registerPrometheus = prometheusmetrics.PrometheusRegister
+)
+
+func prometheusRegister(insights *eksinsight.Registry) {
 	if !prometheusRegistered {
-		prometheusmetrics.PrometheusRegister()
+		registerPrometheus()
+		registerEksInsight(insights)
 		prometheusRegistered = true
 	}
 }
@@ -416,8 +437,10 @@ func (c *IPAMContext) inInsufficientCidrCoolingPeriod() bool {
 // New retrieves IP address usage information from Instance MetaData service and Kubelet
 // then initializes IP address pool data store
 func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPAMContext, error) {
-	prometheusRegister()
 	c := &IPAMContext{}
+	c.eksRefusals = eksinsight.NewRefusals(time.Now)
+	c.eksInsights = eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, time.Now)
+	prometheusRegister(c.eksInsights)
 	c.k8sClient = k8sClient
 	networkClient, err := networkutils.New()
 	if err != nil {
@@ -431,7 +454,7 @@ func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPA
 	c.enableIPv4 = isIPv4Enabled()
 	c.enableIPv6 = isIPv6Enabled()
 	c.disableENIProvisioning = disableENIProvisioning()
-	client, err := awsutils.New(ctx, c.useSubnetDiscovery, c.useCustomNetworking, disableLeakedENICleanup(), c.enableIPv4, c.enableIPv6)
+	client, err := awsutils.New(ctx, c.useSubnetDiscovery, c.useCustomNetworking, disableLeakedENICleanup(), c.enableIPv4, c.enableIPv6, c.eksRefusals)
 	if err != nil {
 		return nil, errors.Wrap(err, "ipamd: can not initialize with AWS SDK interface")
 	}
@@ -552,6 +575,8 @@ func (c *IPAMContext) nodeInit(ctx context.Context) error {
 	if c.dataStoreAccess == nil {
 		c.dataStoreAccess = datastore.InitializeDataStores(skipNetworkCards, dsBackingStorePath(), c.enablePrefixDelegation, log)
 	}
+	// Every datastore reads the same IP_COOLDOWN_PERIOD, so card 0's value is the node's.
+	c.ipCooldown = c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex).GetIPCooldownPeriod()
 
 	// check if primary ENI is excluded for ipv6 cluster
 	if c.enableIPv6 && c.useSubnetDiscovery {
@@ -1012,6 +1037,16 @@ func (c *IPAMContext) increaseDatastorePool(ctx context.Context, networkCard int
 	increasedPool, err := c.tryAssignCidrs(ctx, networkCard)
 	if err != nil {
 		if containsInsufficientCIDRsOrSubnetIPs(err) {
+			// With subnet discovery a new ENI may land in another subnet that still has room.
+			// Only start the cooldown if that ENI allocation fails as well.
+			if c.useSubnetDiscovery && c.hasRoomForEni(networkCard) {
+				allocErr := c.tryAllocateENI(ctx, networkCard)
+				if allocErr == nil {
+					c.updateLastNodeIPPoolAction(networkCard)
+					return nil
+				}
+				log.Debugf("Error trying to allocate ENI after insufficient IPs/Prefixes on existing ENIs: %v", allocErr)
+			}
 			log.Errorf("Unable to attach IPs/Prefixes for the ENI, subnet doesn't seem to have enough IPs/Prefixes. Consider using new subnet or carve a reserved range using create-subnet-cidr-reservation")
 			c.lastInsufficientCidrError = time.Now()
 			return nil
@@ -1156,6 +1191,7 @@ func (c *IPAMContext) tryAssignIPs(ctx context.Context, networkCard int) (increa
 
 	// Find an ENI where we can add more IPs
 	enis := c.dataStoreAccess.GetDataStore(networkCard).GetAllocatableENIs(c.maxIPsPerENI, c.useCustomNetworking)
+	var insufficientErr error
 	for _, eni := range enis {
 		if len(eni.AvailableIPv4Cidrs) < c.maxIPsPerENI {
 			currentNumberOfAllocatedIPs := len(eni.AvailableIPv4Cidrs)
@@ -1168,11 +1204,16 @@ func (c *IPAMContext) tryAssignIPs(ctx context.Context, networkCard int) (increa
 				output, err = c.awsClient.AllocIPAddresses(ctx, eni.ID, 1)
 				if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
 					ipamdErrInc("increaseIPPoolAllocIPAddressesFailed")
+					c.eksRefusals.RefusedCardIf(err, networkCard, eni.SubnetID)
 					if c.useSubnetDiscovery && containsInsufficientCIDRsOrSubnetIPs(err) {
+						insufficientErr = errors.Wrap(err, fmt.Sprintf("failed to allocate one IP addresses on ENI %s", eni.ID))
 						continue
 					}
 					return false, errors.Wrap(err, fmt.Sprintf("failed to allocate one IP addresses on ENI %s, err ", eni.ID))
 				}
+			}
+			if err == nil {
+				c.eksRefusals.Cleared(networkCard)
 			}
 
 			var ec2ip4s []ec2types.NetworkInterfacePrivateIpAddress
@@ -1200,7 +1241,9 @@ func (c *IPAMContext) tryAssignIPs(ctx context.Context, networkCard int) (increa
 			return true, nil
 		}
 	}
-	return false, nil
+	// If ENIs were skipped because their subnet is out of addresses, return that error so the caller
+	// can try a new ENI before it enters the InsufficientCidr cooldown.
+	return false, insufficientErr
 }
 
 func (c *IPAMContext) assignIPv6Prefix(ctx context.Context, eniID string, networkCard int) (err error) {
@@ -1272,6 +1315,7 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 	// Returns an ENI which has space for more prefixes to be attached, but this
 	// ENI might not suffice the WARM_IP_TARGET/WARM_PREFIX_TARGET
 	enis := c.dataStoreAccess.GetDataStore(networkCard).GetAllocatableENIs(c.maxPrefixesPerENI, c.useCustomNetworking)
+	var insufficientErr error
 	for _, eni := range enis {
 		currentNumberOfAllocatedPrefixes := len(eni.AvailableIPv4Cidrs)
 		resourcesToAllocate := min((c.maxPrefixesPerENI - currentNumberOfAllocatedPrefixes), toAllocate)
@@ -1282,11 +1326,16 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 			output, err = c.awsClient.AllocIPAddresses(ctx, eni.ID, 1)
 			if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
 				ipamdErrInc("increaseIPPoolAllocIPAddressesFailed")
+				c.eksRefusals.RefusedCardIf(err, networkCard, eni.SubnetID)
 				if c.useSubnetDiscovery && containsInsufficientCIDRsOrSubnetIPs(err) {
+					insufficientErr = errors.Wrap(err, fmt.Sprintf("failed to allocate one IPv4 prefix on ENI %s", eni.ID))
 					continue
 				}
 				return false, errors.Wrap(err, fmt.Sprintf("failed to allocate one IPv4 prefix on ENI %s, err: %v", eni.ID, err))
 			}
+		}
+		if err == nil {
+			c.eksRefusals.Cleared(networkCard)
 		}
 
 		var ec2Prefixes []ec2types.Ipv4PrefixSpecification
@@ -1309,7 +1358,9 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 		c.addENIv4prefixesToDataStore(ec2Prefixes, eni.ID, networkCard)
 		return true, nil
 	}
-	return false, nil
+	// If ENIs were skipped because their subnet is out of prefixes, return that error so the caller
+	// can try a new ENI before it enters the InsufficientCidr cooldown.
+	return false, insufficientErr
 }
 
 // setupENI does following:
@@ -1332,10 +1383,13 @@ func (c *IPAMContext) setupENI(ctx context.Context, eni string, eniMetadata awsu
 		return errors.Wrapf(err, "failed to get route table ID for ENI %s", eni)
 	}
 
-	// Add the ENI to the datastore
-	err = c.dataStoreAccess.GetDataStore(eniMetadata.NetworkCard).AddENI(eni, eniMetadata.DeviceNumber, eni == primaryENI, isTrunkENI, isEFAENI, routeTableID, eniMetadata.SubnetID)
-	if err != nil && err.Error() != datastore.DuplicatedENIError {
-		return errors.Wrapf(err, "failed to add ENI %s to data store", eni)
+	// Add the ENI to the datastore. A trunk ENI is added only after SetupENINetwork below, because
+	// AddNetwork treats GetTrunkENI() != "" as ready for branch VLANs (#3925).
+	if !isTrunkENI {
+		err = c.dataStoreAccess.GetDataStore(eniMetadata.NetworkCard).AddENI(eni, eniMetadata.DeviceNumber, eni == primaryENI, isTrunkENI, isEFAENI, routeTableID, eniMetadata.SubnetID)
+		if err != nil && err.Error() != datastore.DuplicatedENIError {
+			return errors.Wrapf(err, "failed to add ENI %s to data store", eni)
+		}
 	}
 
 	// Store the addressable IP for the ENI
@@ -1348,7 +1402,7 @@ func (c *IPAMContext) setupENI(ctx context.Context, eni string, eniMetadata awsu
 	// Check if this ENI (primary or secondary) is in an excluded subnet and mark it for exclusion.
 	// Fail open on error: aborting here would leave the ENI in the datastore with allocatable IPs
 	// but never wired up via SetupENINetwork, black-holing any pod that gets one of those IPs.
-	if c.useSubnetDiscovery {
+	if c.useSubnetDiscovery && !isTrunkENI {
 		if _, err := c.excludedENIBasedOnSubnetTags(ctx, eni, eniMetadata); err != nil {
 			msg := fmt.Sprintf("subnet-exclusion check failed for ENI %s (subnet %s), treating as not excluded: %v", eni, eniMetadata.SubnetID, err)
 			if eventRecorder := eventrecorder.Get(); eventRecorder != nil {
@@ -1379,12 +1433,22 @@ func (c *IPAMContext) setupENI(ctx context.Context, eni string, eniMetadata awsu
 		err := c.networkClient.SetupENINetwork(c.primaryIP[eni], eniMetadata.MAC, eniMetadata.NetworkCard, subnetCidr, c.maxENI, isTrunkENI, routeTableID, isRuleConfigured)
 		if err != nil {
 			// Failed to set up the ENI
-			errRemove := c.dataStoreAccess.GetDataStore(eniMetadata.NetworkCard).RemoveENIFromDataStore(eni, true)
-			if errRemove != nil {
-				log.Warnf("failed to remove ENI %s: %v", eni, errRemove)
+			if !isTrunkENI {
+				errRemove := c.dataStoreAccess.GetDataStore(eniMetadata.NetworkCard).RemoveENIFromDataStore(eni, true)
+				if errRemove != nil {
+					log.Warnf("failed to remove ENI %s: %v", eni, errRemove)
+				}
 			}
 			delete(c.primaryIP, eni)
 			return errors.Wrapf(err, "failed to set up ENI %s network", eni)
+		}
+	}
+
+	if isTrunkENI {
+		err = c.dataStoreAccess.GetDataStore(eniMetadata.NetworkCard).AddENI(eni, eniMetadata.DeviceNumber, eni == primaryENI, isTrunkENI, isEFAENI, routeTableID, eniMetadata.SubnetID)
+		if err != nil && err.Error() != datastore.DuplicatedENIError {
+			delete(c.primaryIP, eni)
+			return errors.Wrapf(err, "failed to add ENI %s to data store", eni)
 		}
 	}
 
