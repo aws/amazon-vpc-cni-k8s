@@ -14,12 +14,17 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"testing"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	mock_ipamwrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/hostipamwrapper/mocks"
 	mock_iptables "github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper/mocks"
@@ -108,9 +113,44 @@ func TestCmdAddV4(t *testing.T) {
 	fmt.Println()
 }
 
-func TestCmdDelV4(t *testing.T) {
-	ctrl := gomock.NewController(t)
+func TestCmdAddV4FailureUndoesSnatBeforeRelease(t *testing.T) {
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0", "name":"aws-cni", "type":"egress-cni", "mtu":"9001", "enabled":"true",
+			"nodeIP":"192.168.1.123", "ipam":{"type":"host-local"},
+			"pluginLogFile":"egress-plugin.log", "pluginLogLevel":"DEBUG",
+			"prevResult":{"cniVersion":"1.0.0", "interfaces":[{"name":"eth0"}], "ips":[], "dns":{}}
+		}`),
+	}
+	for _, snatErr := range []error{nil, errors.New("xtables lock timeout")} {
+		t.Run(fmt.Sprintf("snatErr=%v", snatErr), func(t *testing.T) {
+			ec := newMockContext(t)
+			ec.Procsys = mock_procsyswrapper.NewMockProcSys(gomock.NewController(t))
+			ipam := ec.Ipam.(*mock_ipamwrapper.MockHostIpam)
+			ipam.EXPECT().ExecAdd("host-local", gomock.Any()).Return(&current.Result{
+				CNIVersion: "1.0.0",
+				IPs:        []*current.IPConfig{{Address: net.IPNet{IP: net.ParseIP("169.254.172.10"), Mask: net.CIDRMask(22, 32)}}},
+			}, nil)
+			ec.Procsys.(*mock_procsyswrapper.MockProcSys).EXPECT().Get("net/ipv4/ip_forward").Return("", errors.New("read-only file system"))
 
+			// ADD fails after host-local allocated the IP; its rollback must run DEL's teardown before releasing it
+			ipt := ec.IPTablesIface.(*mock_iptables.MockIPTablesIface)
+			ipt.EXPECT().Delete("nat", "POSTROUTING", gomock.Any()).Return(snatErr)
+			if snatErr == nil {
+				ipt.EXPECT().ClearChain("nat", snatChainV4).Return(nil)
+				ipt.EXPECT().DeleteChain("nat", snatChainV4).Return(nil)
+				flush := ec.Link.(*mock_netlinkwrapper.MockNetLink).EXPECT().ConntrackDeleteFilters(gomock.Any(), netlink.InetFamily(netlink.FAMILY_V4), gomock.Any()).Return(uint(0), nil)
+				ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil).After(flush)
+			} // else no ExecDel expectation: the IP must stay reserved so the runtime's DEL can find it
+
+			assert.ErrorContains(t, add(args, &ec), "could not enable IP forwarding")
+		})
+	}
+}
+
+func TestCmdDelV4(t *testing.T) {
 	args := &skel.CmdArgs{
 		ContainerID: containerIDV4,
 		IfName:      "eth0",
@@ -141,26 +181,80 @@ func TestCmdDelV4(t *testing.T) {
 		}`),
 	}
 
-	ec := egressContext{
-		Ns:            mock_nswrapper.NewMockNS(ctrl),
-		NsPath:        "/var/run/netns/cni-xxxx",
+	for _, flushErr := range []error{nil, errors.New("conntrack netlink failure")} {
+		t.Run(fmt.Sprintf("flushErr=%v", flushErr), func(t *testing.T) {
+			ec := newMockContext(t)
+
+			var actualIptablesDel []string
+			var actualFilters []netlink.CustomConntrackFilter
+			// no Ns mock: DEL must not depend on the pod netns, which is often gone by the time DEL retries
+			SetupDelExpect(ec, snatChainV4, containerIDV4, "169.254.172.10", netlink.FAMILY_V4, &actualIptablesDel, &actualFilters, flushErr)
+
+			err := del(args, &ec)
+			if flushErr != nil {
+				// the mock has no ExecDel expectation here, so releasing the IP would also fail the test
+				assert.ErrorContains(t, err, "failed to delete conntrack entries for 169.254.172.10")
+			} else {
+				assert.Nil(t, err)
+			}
+
+			expectIptablesDel := []string{
+				fmt.Sprintf("nat POSTROUTING -s 169.254.172.10 -j %s -m comment --comment name: \"aws-cni\" id: \"containerId-123\"", snatChainV4),
+				fmt.Sprintf("clear chain nat %s", snatChainV4),
+				fmt.Sprintf("del chain nat %s", snatChainV4)}
+			assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
+
+			assertFlushesOnlyPodFlows(t, actualFilters, "169.254.172.10", "169.254.172.11", "10.0.0.2", "192.168.1.123")
+		})
+	}
+
+	t.Run("nothing allocated", func(t *testing.T) {
+		// The runtime repeats DEL after a successful one; host-local has released the IP by then, so there is
+		// nothing to tear down. The mocks have no iptables or conntrack expectations, so any such call fails.
+		ec := newMockContext(t)
+		ec.Ipam.(*mock_ipamwrapper.MockHostIpam).EXPECT().AllocatedIPs(gomock.Any(), containerIDV4, "eth0").Return(nil, nil)
+		ec.Ipam.(*mock_ipamwrapper.MockHostIpam).EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+		assert.NoError(t, del(args, &ec))
+	})
+
+	t.Run("SNAT cleanup fails", func(t *testing.T) {
+		// no ExecDel expectation: the IP must stay reserved, since a retry can no longer find it once released
+		ec := newMockContext(t)
+		ec.Ipam.(*mock_ipamwrapper.MockHostIpam).EXPECT().AllocatedIPs(gomock.Any(), containerIDV4, "eth0").Return([]net.IP{net.ParseIP("169.254.172.10")}, nil)
+		ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("nat", "POSTROUTING", gomock.Any()).Return(errors.New("xtables lock timeout"))
+		assert.ErrorContains(t, del(args, &ec), "xtables lock timeout")
+	})
+}
+
+func newMockContext(t *testing.T) egressContext {
+	ctrl := gomock.NewController(t)
+	return egressContext{
 		IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl),
 		Ipam:          mock_ipamwrapper.NewMockHostIpam(ctrl),
 		Link:          mock_netlinkwrapper.NewMockNetLink(ctrl),
 	}
+}
 
-	var actualIptablesDel []string
-	err := SetupDelExpectV4(ec, &actualIptablesDel)
-	assert.Nil(t, err)
-
-	err = del(args, &ec)
-	assert.Nil(t, err)
-
-	expectIptablesDel := []string{
-		fmt.Sprintf("nat POSTROUTING -s 169.254.172.10 -j %s -m comment --comment name: \"aws-cni\" id: \"containerId-123\"", snatChainV4),
-		fmt.Sprintf("clear chain nat %s", snatChainV4),
-		fmt.Sprintf("del chain nat %s", snatChainV4)}
-	assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
+// assertFlushesOnlyPodFlows checks the filters against SNAT'd flows as the kernel records them: the original
+// tuple carries the pod egress IP, the reply tuple carries the node IP. ConntrackDeleteFilters deletes a flow
+// if any filter matches it.
+func assertFlushesOnlyPodFlows(t *testing.T, filters []netlink.CustomConntrackFilter, podIP, otherPodIP, peerIP, nodeIP string) {
+	snatFlow := func(src string) *netlink.ConntrackFlow {
+		return &netlink.ConntrackFlow{
+			Forward: netlink.IPTuple{Protocol: unix.IPPROTO_UDP, SrcIP: net.ParseIP(src), DstIP: net.ParseIP(peerIP), SrcPort: 5555, DstPort: 9},
+			Reverse: netlink.IPTuple{Protocol: unix.IPPROTO_UDP, SrcIP: net.ParseIP(peerIP), DstIP: net.ParseIP(nodeIP), SrcPort: 9, DstPort: 5555},
+		}
+	}
+	matchesAny := func(flow *netlink.ConntrackFlow) bool {
+		for _, f := range filters {
+			if f.MatchConntrackFlow(flow) {
+				return true
+			}
+		}
+		return false
+	}
+	assert.True(t, matchesAny(snatFlow(podIP)), "deleted pod's SNAT'd flow must be flushed")
+	assert.False(t, matchesAny(snatFlow(otherPodIP)), "another pod's flow on the same node must survive")
 }
 
 func TestCmdAddV6(t *testing.T) {
@@ -232,8 +326,6 @@ func TestCmdAddV6(t *testing.T) {
 }
 
 func TestCmdDelV6(t *testing.T) {
-	ctrl := gomock.NewController(t)
-
 	args := &skel.CmdArgs{
 		ContainerID: containerIDV6,
 		IfName:      "eth0",
@@ -263,24 +355,28 @@ func TestCmdDelV6(t *testing.T) {
 				"vethPrefix":"eni"
 		}`),
 	}
-	ec := egressContext{
-		Ns:            mock_nswrapper.NewMockNS(ctrl),
-		NsPath:        "/var/run/netns/cni-xxxx",
-		Ipam:          mock_ipamwrapper.NewMockHostIpam(ctrl),
-		Link:          mock_netlinkwrapper.NewMockNetLink(ctrl),
-		IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl),
+	for _, flushErr := range []error{nil, errors.New("conntrack netlink failure")} {
+		t.Run(fmt.Sprintf("flushErr=%v", flushErr), func(t *testing.T) {
+			ec := newMockContext(t)
+
+			var actualIptablesDel []string
+			var actualFilters []netlink.CustomConntrackFilter
+			SetupDelExpect(ec, snatChainV6, containerIDV6, "fd00::10", netlink.FAMILY_V6, &actualIptablesDel, &actualFilters, flushErr)
+
+			err := del(args, &ec)
+			if flushErr != nil {
+				assert.ErrorContains(t, err, "failed to delete conntrack entries for fd00::10")
+			} else {
+				assert.Nil(t, err)
+			}
+
+			expectIptablesDel := []string{
+				fmt.Sprintf("nat POSTROUTING -s fd00::10 -j %s -m comment --comment name: \"aws-cni\" id: \"%s\"", snatChainV6, containerIDV6),
+				fmt.Sprintf("clear chain nat %s", snatChainV6),
+				fmt.Sprintf("del chain nat %s", snatChainV6)}
+			assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
+
+			assertFlushesOnlyPodFlows(t, actualFilters, "fd00::10", "fd00::11", "2001:db8::2", "2600::")
+		})
 	}
-
-	var actualIptablesDel []string
-	err := SetupDelExpectV6(ec, snatChainV6, &actualIptablesDel)
-	assert.Nil(t, err)
-
-	err = del(args, &ec)
-	assert.Nil(t, err)
-
-	expectIptablesDel := []string{
-		fmt.Sprintf("nat POSTROUTING -s fd00::10 -j %s -m comment --comment name: \"aws-cni\" id: \"%s\"", snatChainV6, containerIDV6),
-		fmt.Sprintf("clear chain nat %s", snatChainV6),
-		fmt.Sprintf("del chain nat %s", snatChainV6)}
-	assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
 }
