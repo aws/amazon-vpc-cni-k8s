@@ -4822,3 +4822,20 @@ func TestIncreaseDatastorePoolBackoffIsPerNetworkCard(t *testing.T) {
 	// The failed card is still in backoff, so it makes no second EC2 call.
 	assert.NoError(t, c.increaseDatastorePool(ctx, otherCard))
 }
+
+func TestInitHyperPodDisablesSubnetDiscovery(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+	m.awsutils.EXPECT().InitHyperPodFromProviderID(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	c := hyperPodTestContext(m, 2, 1)
+	c.useSubnetDiscovery = true
+	assert.NoError(t, c.initHyperPod(context.Background(), "aws:///us-west-2a/i-0abc123def4567890"))
+	assert.True(t, c.useSubnetDiscovery)
+
+	m.isHyperPod = true
+	c = hyperPodTestContext(m, 2, 1)
+	c.useSubnetDiscovery = true
+	assert.NoError(t, c.initHyperPod(context.Background(), "aws:///us-west-2a/sagemaker/cluster/hyperpod-abc-i-0abc123def4567890"))
+	assert.False(t, c.useSubnetDiscovery)
+}
