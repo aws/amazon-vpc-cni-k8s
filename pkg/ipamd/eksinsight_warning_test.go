@@ -144,25 +144,34 @@ func suppliesWhateverIsAsked(m *testMocks, eniID string, prefixes bool, asked *[
 // tell a clear apart from a warning that was never publishable.
 func publishableWarning(ctx *IPAMContext, clk *testClock, subnet string) {
 	for elapsed := time.Duration(0); elapsed <= eksinsight.WarningHoldDown; elapsed += 10 * time.Second {
-		ctx.eksInsights.RecordCapacityLow([]string{subnet}, eksinsight.WarningHoldDown)
+		ctx.eksInsights.RecordCapacityLow([]string{subnet})
 		clk.advance(10 * time.Second)
 	}
 }
 
 // ---------- the warning's timings against ipamd's own ----------
 
-// eksinsight sizes its window against ipamd's retry cooldown but cannot import this package, so
-// it keeps its own copy of the number. This is the only place both are visible.
-func TestTheWarningWindowCoversIpamdsRetryBackoff(t *testing.T) {
-	assert.Equal(t, insufficientCidrErrorCooldown, eksinsight.InsufficientCidrBackoff,
-		"eksinsight's copy of the retry cooldown has drifted from ipamd's")
+// refusalGap is what ipamd tells the registry about its own pacing, so it has to match how long
+// ipamd can actually stay quiet: the cooldown it waits out, then its next tick.
+func TestRefusalGapMatchesHowLongIpamdStaysQuiet(t *testing.T) {
+	assert.Equal(t, insufficientCidrErrorCooldown+ipPoolMonitorInterval, refusalGap)
+}
 
-	// After a refusal ipamd waits out the cooldown, then asks again on its next tick. The window
-	// has to cover that whole gap or consecutive refusals land in separate runs and the warning
-	// can never serve its hold-down.
-	worstGap := insufficientCidrErrorCooldown + ipPoolMonitorInterval
-	assert.Greater(t, eksinsight.WarningWindow, worstGap,
-		"a refusal arriving one cooldown plus one tick later must extend the run")
+// Refusals arriving at that pacing are the slowest ipamd can report, so they must still build a
+// run long enough to publish rather than each expiring before the next one lands.
+func TestRefusalsOneGapApartStillPublish(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	ctx := ctxWith(m, dsWith(t, 0, subnetA, 0))
+	clk := withInsights(ctx)
+
+	ctx.eksInsights.RecordCapacityLow([]string{subnetA})
+	require.Empty(t, warned(t, ctx), "one refusal never publishes")
+
+	clk.advance(refusalGap)
+	ctx.eksInsights.RecordCapacityLow([]string{subnetA})
+	assert.Equal(t, []string{subnetA}, warned(t, ctx), "two refusals a gap apart span the hold-down")
 }
 
 // ---------- the top-up writer ----------
@@ -186,7 +195,69 @@ func TestABulkRefusalThatStillSuppliesOneIsAWarningNotAFailure(t *testing.T) {
 
 	assert.Equal(t, []string{subnetA}, warned(t, ctx))
 	assert.Empty(t, failing(t, ctx), "no pod was refused an address")
-	assert.Empty(t, ctx.eksRefusals.Recent(0), "a subnet that supplied is not blocking the card")
+	assert.Empty(t, ctx.eksRefusals.Recent(0), "the retry supplied, so nothing was noted for the card")
+}
+
+// The retry's single address must not wipe what an earlier refusal left for the failure path.
+// Losing it leaves a pod that cannot get an address reported as at risk, which says nothing has
+// broken yet.
+func TestTheRetrySupplyingOneKeepsAnEarlierRefusal(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	ctx, eniID := topUpContext(t, m, false)
+	withInsights(ctx)
+
+	// An earlier cycle was refused outright and left the card blocked.
+	ctx.eksRefusals.RefusedCardIf(shortage("InsufficientFreeAddressesInSubnet"), 0, subnetA)
+	require.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0), "precondition: the card is blocked")
+
+	onlyOneAvailable(m, eniID, "InsufficientFreeAddressesInSubnet", false)
+	_, err := ctx.tryAssignIPs(context.Background(), 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0),
+		"one address is not the card finding somewhere to grow")
+}
+
+func TestTheRetrySupplyingOnePrefixKeepsAnEarlierRefusal(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	ctx, eniID := topUpContext(t, m, true)
+	ctx.maxPrefixesPerENI = 4
+	ctx.warmPrefixTarget = 4 // so the first ask is for more than one prefix
+	withInsights(ctx)
+
+	ctx.eksRefusals.RefusedCardIf(shortage("InsufficientCidrBlocks"), 0, subnetA)
+	require.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0), "precondition: the card is blocked")
+
+	onlyOneAvailable(m, eniID, "InsufficientCidrBlocks", true)
+	_, err := ctx.tryAssignPrefixes(context.Background(), 0)
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0),
+		"one prefix is not the card finding somewhere to grow")
+}
+
+// The whole ask being met is the card finding room, so the clear still happens there.
+func TestTheWholeAskBeingMetClearsTheCard(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	ctx, eniID := topUpContext(t, m, false)
+	withInsights(ctx)
+
+	ctx.eksRefusals.RefusedCardIf(shortage("InsufficientFreeAddressesInSubnet"), 0, subnetA)
+	require.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0), "precondition: the card is blocked")
+
+	var asked []int
+	suppliesWhateverIsAsked(m, eniID, false, &asked)
+	_, err := ctx.tryAssignIPs(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, []int{9}, asked, "the first ask was met outright")
+
+	assert.Empty(t, ctx.eksRefusals.Recent(0), "the card grew, so nothing is blocking it")
 }
 
 func TestABulkPrefixRefusalThatStillSuppliesOneIsAWarning(t *testing.T) {
@@ -216,15 +287,20 @@ func TestATotalRefusalIsAlsoNotedAsAWarning(t *testing.T) {
 	defer m.ctrl.Finish()
 
 	ctx, eniID := topUpContext(t, m, false)
-	withInsights(ctx)
-	m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), eniID, 9).
-		Return(nil, shortage("InsufficientFreeAddressesInSubnet"))
-	m.awsutils.EXPECT().AllocIPAddresses(gomock.Any(), eniID, 1).
-		Return(nil, shortage("InsufficientFreeAddressesInSubnet"))
+	clk := withInsights(ctx)
+	alwaysFailsWith(m, eniID, shortage("InsufficientFreeAddressesInSubnet"))
 
-	_, err := ctx.tryAssignIPs(context.Background(), 0)
-	require.Error(t, err)
+	// A run, so the warning can clear its hold-down and be seen. One refusal would be recorded
+	// but never published, which cannot tell a missing note from an unpublishable one.
+	for elapsed := time.Duration(0); elapsed <= eksinsight.WarningHoldDown; elapsed += 10 * time.Second {
+		_, err := ctx.tryAssignIPs(context.Background(), 0)
+		require.Error(t, err)
+		clk.advance(10 * time.Second)
+	}
+
 	assert.Equal(t, []string{subnetA}, ctx.eksRefusals.Recent(0), "evidence for the failure path")
+	assert.Equal(t, []string{subnetA}, warned(t, ctx), "and noted as a warning")
+	assert.Empty(t, failing(t, ctx), "no pod was refused an address, so nothing failed yet")
 }
 
 // The bulk ask can fail for a reason that says nothing about the subnet, and then the retry's
@@ -326,10 +402,12 @@ func TestANonShortageBulkFailureIsNotAWarning(t *testing.T) {
 	}
 }
 
-// ---------- clearing ----------
+// ---------- how a warning ends ----------
 
-// Only an ask for more than one that was met proves the subnet has capacity.
-func TestSupplyingTheWholeAskClearsTheWarning(t *testing.T) {
+// A met ask shows only that the subnet had as much as was asked for. A subnet down to its last
+// few addresses meets a small ask and then refuses the next one, so the warning stands and ends
+// by lapsing instead.
+func TestSupplyingTheWholeAskDoesNotClearTheWarning(t *testing.T) {
 	m := setup(t)
 	defer m.ctrl.Finish()
 
@@ -343,8 +421,8 @@ func TestSupplyingTheWholeAskClearsTheWarning(t *testing.T) {
 
 	_, err := ctx.tryAssignIPs(context.Background(), 0)
 	require.NoError(t, err)
-	require.Equal(t, []int{9}, asked, "the ask has to be for more than one for the clear to apply")
-	assert.Empty(t, warned(t, ctx), "the subnet supplied the whole ask, so it has capacity")
+	require.Equal(t, []int{9}, asked, "the whole ask was met")
+	assert.Equal(t, []string{subnetA}, warned(t, ctx), "the warning stands")
 }
 
 // This is the inversion to guard against: the retry for one succeeding is the warning's own
@@ -416,7 +494,7 @@ func TestAnAskForOnePrefixBeingMetDoesNotClearTheWarning(t *testing.T) {
 		"one prefix is what a subnet down to its last aligned /28 can still supply")
 }
 
-func TestSupplyingTheWholePrefixAskClearsTheWarning(t *testing.T) {
+func TestSupplyingTheWholePrefixAskDoesNotClearTheWarning(t *testing.T) {
 	m := setup(t)
 	defer m.ctrl.Finish()
 
@@ -432,8 +510,8 @@ func TestSupplyingTheWholePrefixAskClearsTheWarning(t *testing.T) {
 
 	_, err := ctx.tryAssignPrefixes(context.Background(), 0)
 	require.NoError(t, err)
-	require.Equal(t, []int{4}, asked)
-	assert.Empty(t, warned(t, ctx), "the subnet supplied every prefix asked for")
+	require.Equal(t, []int{4}, asked, "every prefix asked for was supplied")
+	assert.Equal(t, []string{subnetA}, warned(t, ctx), "the warning stands")
 }
 
 // ---------- what one event alone does ----------
@@ -569,17 +647,4 @@ func TestTheDrainRunsWhenTheENICannotBeCreated(t *testing.T) {
 		clk.advance(10 * time.Second)
 	}
 	assert.Equal(t, []string{subnetB}, warned(t, ctx))
-}
-
-// Each refusal is handed over once, so a stale entry cannot keep refreshing the warning.
-func TestTheDrainTakesEachRefusalOnce(t *testing.T) {
-	m := setup(t)
-	defer m.ctrl.Finish()
-
-	ctx := ctxWith(m, dsWith(t, 0, subnetA, 0))
-	withInsights(ctx)
-	ctx.eksRefusals.RefusedAddAsWarningIf(shortage("InsufficientFreeAddressesInSubnet"), subnetB)
-
-	require.Equal(t, []string{subnetB}, ctx.eksRefusals.TakeWarnings())
-	assert.Empty(t, ctx.eksRefusals.TakeWarnings())
 }

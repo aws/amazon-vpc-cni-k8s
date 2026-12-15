@@ -173,6 +173,11 @@ const (
 	// 120 seconds for a retry.
 	insufficientCidrErrorCooldown = 120 * time.Second
 
+	// refusalGap is the longest ipamd leaves between asks on a subnet short of addresses: it
+	// waits out the cooldown, then asks again on its next tick. The insight registry stretches a
+	// subnet's warning over this gap so that consecutive refusals count as one run.
+	refusalGap = insufficientCidrErrorCooldown + ipPoolMonitorInterval
+
 	// envManageUntaggedENI is used to determine if untagged ENIs should be managed or unmanaged
 	envManageUntaggedENI = "MANAGE_UNTAGGED_ENI"
 
@@ -258,9 +263,10 @@ type IPAMContext struct {
 	enableMultiNICSupport     bool
 	withApiServer             bool
 	// eksRefusals records the subnets EC2 refused. The pool top-up path here and createENI in
-	// awsutils both write to it, and a failed pod ADD reads it. eksInsights holds what that
-	// ADD decides to report, and is the collector the metrics endpoint registers. Tests build
-	// their own on a clock they control.
+	// awsutils both write to it. A failed pod ADD reads its per-card record, and tryAllocateENI
+	// drains its warning buffer into eksInsights. eksInsights holds everything to report and is
+	// the collector the metrics endpoint registers. Tests build their own on a clock they
+	// control.
 	eksInsights *eksinsight.Registry
 	eksRefusals *eksinsight.Refusals
 	// ipCooldown is IP_COOLDOWN_PERIOD, read once because a datastore never changes it. The
@@ -432,8 +438,8 @@ func (c *IPAMContext) inInsufficientCidrCoolingPeriod() bool {
 // then initializes IP address pool data store
 func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPAMContext, error) {
 	c := &IPAMContext{}
-	c.eksRefusals = eksinsight.NewRefusals(time.Now)
-	c.eksInsights = eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, time.Now)
+	c.eksRefusals = eksinsight.NewRefusals(time.Now, refusalGap)
+	c.eksInsights = eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, refusalGap, time.Now)
 	prometheusRegister(c.eksInsights)
 	c.k8sClient = k8sClient
 	networkClient, err := networkutils.New()
@@ -1128,7 +1134,7 @@ func (c *IPAMContext) tryAllocateENI(ctx context.Context, networkCard int) error
 		eni, err := c.awsClient.AllocENI(ctx, securityGroups, eniCfgSubnet, resourcesToAllocate, networkCard)
 		// Drained whether or not the ENI was created: a subnet refused on the way to a working
 		// ENI has no other trace, because AllocENI clears the card on success.
-		c.eksInsights.RecordCapacityLow(c.eksRefusals.TakeWarnings(), eksinsight.WarningHoldDown)
+		c.eksInsights.RecordCapacityLow(c.eksRefusals.TakeWarnings())
 		if err != nil {
 			log.Errorf("Failed to increase pool size due to not able to allocate ENI %v", err)
 			ipamdErrInc("increaseIPPoolAllocENI")
@@ -1194,12 +1200,9 @@ func (c *IPAMContext) tryAssignIPs(ctx context.Context, networkCard int) (increa
 			// Try to allocate all available IPs for this ENI
 			resourcesToAllocate := min((c.maxIPsPerENI - currentNumberOfAllocatedIPs), toAllocate)
 			output, err := c.awsClient.AllocIPAddresses(ctx, eni.ID, resourcesToAllocate)
-			retriedForOne := false
 			if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
 				log.Warnf("failed to allocate all available IP addresses on ENI %s, err: %v", eni.ID, err)
-				// Any success below comes from the retry's single address, not from this ask.
-				retriedForOne = true
-				c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID, eksinsight.WarningHoldDown)
+				c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID)
 				// Try to just get one more IP
 				output, err = c.awsClient.AllocIPAddresses(ctx, eni.ID, 1)
 				if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
@@ -1208,22 +1211,18 @@ func (c *IPAMContext) tryAssignIPs(ctx context.Context, networkCard int) (increa
 					// about the subnet, such as a throttle, and then this is the only refusal
 					// there is.
 					c.eksRefusals.RefusedCardIf(err, networkCard, eni.SubnetID)
-					c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID, eksinsight.WarningHoldDown)
+					c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID)
 					if c.useSubnetDiscovery && containsInsufficientCIDRsOrSubnetIPs(err) {
 						insufficientErr = errors.Wrap(err, fmt.Sprintf("failed to allocate one IP addresses on ENI %s", eni.ID))
 						continue
 					}
 					return false, errors.Wrap(err, fmt.Sprintf("failed to allocate one IP addresses on ENI %s, err ", eni.ID))
 				}
-			}
-			if err == nil {
+			} else if err == nil {
+				// Only the whole ask being met shows this card has somewhere to grow. The retry's
+				// single address is the state the warning is about and leaves any earlier refusal
+				// still blocking the card, so it must not reach here.
 				c.eksRefusals.Cleared(networkCard)
-				// Only an ask for more than one being met proves capacity, so the retry's single
-				// address never clears the warning. A subnet down to its last few addresses can
-				// still satisfy an ask for one.
-				if !retriedForOne && resourcesToAllocate > 1 {
-					c.eksInsights.ClearCapacityLow(eni.SubnetID)
-				}
 			}
 
 			var ec2ip4s []ec2types.NetworkInterfacePrivateIpAddress
@@ -1330,12 +1329,9 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 		currentNumberOfAllocatedPrefixes := len(eni.AvailableIPv4Cidrs)
 		resourcesToAllocate := min((c.maxPrefixesPerENI - currentNumberOfAllocatedPrefixes), toAllocate)
 		output, err := c.awsClient.AllocIPAddresses(ctx, eni.ID, resourcesToAllocate)
-		retriedForOne := false
 		if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
 			log.Warnf("failed to allocate all available IPv4 Prefixes on ENI %s, err: %v", eni.ID, err)
-			// Any success below comes from the retry's single prefix, not from this ask.
-			retriedForOne = true
-			c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID, eksinsight.WarningHoldDown)
+			c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID)
 			// Try to just get one more prefix
 			output, err = c.awsClient.AllocIPAddresses(ctx, eni.ID, 1)
 			if err != nil && !containsPrivateIPAddressLimitExceededError(err) {
@@ -1344,21 +1340,18 @@ func (c *IPAMContext) tryAssignPrefixes(ctx context.Context, networkCard int) (i
 				// about the subnet, such as a throttle, and then this is the only refusal there
 				// is.
 				c.eksRefusals.RefusedCardIf(err, networkCard, eni.SubnetID)
-				c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID, eksinsight.WarningHoldDown)
+				c.eksInsights.RecordCapacityLowIf(err, eni.SubnetID)
 				if c.useSubnetDiscovery && containsInsufficientCIDRsOrSubnetIPs(err) {
 					insufficientErr = errors.Wrap(err, fmt.Sprintf("failed to allocate one IPv4 prefix on ENI %s", eni.ID))
 					continue
 				}
 				return false, errors.Wrap(err, fmt.Sprintf("failed to allocate one IPv4 prefix on ENI %s, err: %v", eni.ID, err))
 			}
-		}
-		if err == nil {
+		} else if err == nil {
+			// Only the whole ask being met shows this card has somewhere to grow. The retry's
+			// single prefix is the state the warning is about and leaves any earlier refusal
+			// still blocking the card, so it must not reach here.
 			c.eksRefusals.Cleared(networkCard)
-			// Only an ask for more than one prefix being met proves capacity, so the retry's
-			// single prefix never clears the warning.
-			if !retriedForOne && resourcesToAllocate > 1 {
-				c.eksInsights.ClearCapacityLow(eni.SubnetID)
-			}
 		}
 
 		var ec2Prefixes []ec2types.Ipv4PrefixSpecification

@@ -27,9 +27,15 @@ import (
 
 const subnetC = "subnet-0cccc2fe41543d2ec"
 
+// testRefusalGap is the gap ipamd passes in: its retry cooldown plus one pool-manager tick.
+const testRefusalGap = 125 * time.Second
+
+// testWarningWindow is the window the registry derives from that gap.
+const testWarningWindow = testRefusalGap + warningMargin
+
 // warn notes that EC2 refused the given subnets while pods were still being served.
 func warn(r *Registry, subnets ...string) {
-	r.RecordCapacityLow(subnets, WarningHoldDown)
+	r.RecordCapacityLow(subnets)
 }
 
 // keepRefusing records a refusal every 10s for d.
@@ -83,7 +89,7 @@ func TestAWarningClearsWhenTheRefusalsStop(t *testing.T) {
 	keepRefusing(r, clk, holdDown, subnetA)
 	require.Equal(t, []string{subnetA}, warnings(t, r))
 
-	clk.advance(WarningWindow + time.Second)
+	clk.advance(testWarningWindow + time.Second)
 	assert.Empty(t, warnings(t, r), "silence past the window clears the warning")
 }
 
@@ -113,13 +119,13 @@ func TestAGapRestartsTheWarningsClock(t *testing.T) {
 
 	warn(r, subnetA)
 	for _, at := range []time.Duration{0, 10, 30} {
-		clk.t = start.Add(WarningWindow + (10+at)*time.Second)
+		clk.t = start.Add(testWarningWindow + (10+at)*time.Second)
 		warn(r, subnetA)
 	}
 	assert.Empty(t, warnings(t, r), "30s of refusals since the gap, not 60")
 
 	for _, at := range []time.Duration{40, 50, 60} {
-		clk.t = start.Add(WarningWindow + (10+at)*time.Second)
+		clk.t = start.Add(testWarningWindow + (10+at)*time.Second)
 		warn(r, subnetA)
 	}
 	assert.Equal(t, []string{subnetA}, warnings(t, r))
@@ -131,7 +137,7 @@ func TestEachWarningSubnetExpiresOnItsOwn(t *testing.T) {
 	require.ElementsMatch(t, []string{subnetA, subnetB}, warnings(t, r))
 
 	// Only A keeps being refused.
-	keepRefusing(r, clk, WarningWindow+10*time.Second, subnetA)
+	keepRefusing(r, clk, testWarningWindow+10*time.Second, subnetA)
 	assert.Equal(t, []string{subnetA}, warnings(t, r), "B went quiet and aged out on its own")
 }
 
@@ -155,11 +161,11 @@ func TestRefusalsArrivingAtIpamdsBackoffCadencePublish(t *testing.T) {
 	warn(r, subnetA)
 	assert.Empty(t, warnings(t, r))
 
-	clk.t = start.Add(InsufficientCidrBackoff)
+	clk.t = start.Add(testRefusalGap)
 	warn(r, subnetA)
 	assert.Equal(t, []string{subnetA}, warnings(t, r), "two refusals a backoff apart span the hold-down")
 
-	clk.t = start.Add(2 * InsufficientCidrBackoff)
+	clk.t = start.Add(2 * testRefusalGap)
 	warn(r, subnetA)
 	assert.Equal(t, []string{subnetA}, warnings(t, r), "and stay published")
 }
@@ -171,32 +177,40 @@ func TestAWarningSurvivesAScrapeLongAfterTheLastRefusal(t *testing.T) {
 	start := clk.t
 
 	warn(r, subnetA)
-	clk.t = start.Add(InsufficientCidrBackoff)
+	clk.t = start.Add(testRefusalGap)
 	warn(r, subnetA)
 	require.Equal(t, []string{subnetA}, warnings(t, r))
 
-	clk.t = start.Add(InsufficientCidrBackoff + stillFailingWindow(WarningHoldDown) + time.Second)
+	clk.t = start.Add(testRefusalGap + stillFailingWindow(WarningHoldDown) + time.Second)
 	assert.Equal(t, []string{subnetA}, warnings(t, r),
 		"a scrape past the failure's window must still see the warning")
 
-	clk.t = start.Add(InsufficientCidrBackoff + 90*time.Second)
+	clk.t = start.Add(testRefusalGap + 90*time.Second)
 	assert.Equal(t, []string{subnetA}, warnings(t, r), "and 90s after the last refusal")
 
-	clk.t = start.Add(InsufficientCidrBackoff + WarningWindow + time.Second)
+	clk.t = start.Add(testRefusalGap + testWarningWindow + time.Second)
 	assert.Empty(t, warnings(t, r), "but not past its own window")
 }
 
-// The window must outlast the backoff, or the next refusal lands after the run has ended and the
-// hold-down can never be served.
-func TestTheWarningWindowOutlastsIpamdsBackoff(t *testing.T) {
-	assert.Greater(t, WarningWindow, InsufficientCidrBackoff)
-	assert.Greater(t, WarningWindow, WarningHoldDown)
+// The window the registry derives must outlast the gap it was given, or the next refusal lands
+// after the run has ended and the hold-down can never be served. It must also outlast the
+// hold-down itself, or no run can ever reach it.
+func TestTheWindowOutlastsTheGapItIsDerivedFrom(t *testing.T) {
+	r, _ := newTestRegistry()
+	warn(r, subnetA)
+
+	r.mu.Lock()
+	window := r.warningWindow
+	r.mu.Unlock()
+
+	assert.Greater(t, window, testRefusalGap, "a refusal at the end of the gap must extend the run")
+	assert.Greater(t, window, time.Duration(WarningHoldDown), "a run must be able to reach the hold-down")
 }
 
 // The failure's window is shorter than ipamd's backoff, so a warning on it would expire between
 // refusals and never accumulate a run.
 func TestTheWarningDoesNotUseTheFailuresWindow(t *testing.T) {
-	assert.Less(t, stillFailingWindow(holdDown), InsufficientCidrBackoff)
+	assert.Less(t, stillFailingWindow(holdDown), testRefusalGap)
 
 	r, clk := newTestRegistry()
 	start := clk.t
@@ -292,33 +306,32 @@ func TestASubnetIsNeverBothAFailureAndAWarning(t *testing.T) {
 	assert.Equal(t, 1, series(r))
 }
 
-// ---------- clearing ----------
+// ---------- how a warning ends ----------
 
-func TestClearCapacityLowForgetsTheSubnet(t *testing.T) {
+// Nothing a caller can report ends a warning early, so a subnet that goes quiet is reported until
+// its window lapses and no longer.
+func TestAWarningEndsOnlyWhenItsWindowLapses(t *testing.T) {
 	r, clk := newTestRegistry()
 	keepRefusing(r, clk, holdDown, subnetA)
 	require.Equal(t, []string{subnetA}, warnings(t, r))
 
-	r.ClearCapacityLow(subnetA)
-	assert.Empty(t, warnings(t, r))
+	warn(r, subnetA) // so the window is measured from here
+	clk.advance(testWarningWindow)
+	assert.Equal(t, []string{subnetA}, warnings(t, r), "still inside the window")
+
+	clk.advance(time.Second)
+	assert.Empty(t, warnings(t, r), "past it")
 }
 
-func TestClearCapacityLowLeavesTheOtherSubnets(t *testing.T) {
+// A warning going quiet leaves another subnet's warning alone.
+func TestOneWarningLapsingLeavesTheOthers(t *testing.T) {
 	r, clk := newTestRegistry()
 	keepRefusing(r, clk, holdDown, subnetA, subnetB)
 	require.Len(t, warnings(t, r), 2)
 
-	r.ClearCapacityLow(subnetA)
+	// Only subnetB keeps refusing, so subnetA's window runs out on its own.
+	keepRefusing(r, clk, testWarningWindow+10*time.Second, subnetB)
 	assert.Equal(t, []string{subnetB}, warnings(t, r))
-}
-
-func TestClearCapacityLowDoesNotTouchFailures(t *testing.T) {
-	r, clk := newTestRegistry()
-	keepFailing(r, clk, holdDown, subnetA)
-	require.Equal(t, []string{subnetA}, failures(t, r))
-
-	r.ClearCapacityLow(subnetA)
-	assert.Equal(t, []string{subnetA}, failures(t, r), "clearing a warning is not clearing a failure")
 }
 
 // ---------- RecordCapacityLowIf ----------
@@ -339,7 +352,7 @@ func TestRecordCapacityLowIfOnlyActsOnAddressShortages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r, clk := newTestRegistry()
 			for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
-				r.RecordCapacityLowIf(tc.err, subnetA, WarningHoldDown)
+				r.RecordCapacityLowIf(tc.err, subnetA)
 				clk.advance(10 * time.Second)
 			}
 			if tc.recorded {
@@ -354,7 +367,7 @@ func TestRecordCapacityLowIfOnlyActsOnAddressShortages(t *testing.T) {
 func TestRecordCapacityLowIfIgnoresAnEmptySubnetID(t *testing.T) {
 	r, clk := newTestRegistry()
 	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
-		r.RecordCapacityLowIf(apiError(insufficientFreeAddresses), "", WarningHoldDown)
+		r.RecordCapacityLowIf(apiError(insufficientFreeAddresses), "")
 		clk.advance(10 * time.Second)
 	}
 	assert.Equal(t, 0, series(r))
@@ -367,13 +380,13 @@ func TestRecordCapacityLowIfIgnoresAnEmptySubnetID(t *testing.T) {
 // refused ipamd.
 func TestFailuresFillTheCapBeforeWarnings(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	r := NewRegistry(2, clk.now)
+	r := NewRegistry(2, testRefusalGap, clk.now)
 
 	errSubnets := []string{subnetA, subnetB, subnetC}
 	warnSubnets := []string{"subnet-0ddd00000000000d1", "subnet-0eee00000000000e2"}
 	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
 		r.Record(errSubnets, holdDown)
-		r.RecordCapacityLow(warnSubnets, WarningHoldDown)
+		r.RecordCapacityLow(warnSubnets)
 		clk.advance(10 * time.Second)
 	}
 
@@ -384,11 +397,11 @@ func TestFailuresFillTheCapBeforeWarnings(t *testing.T) {
 
 func TestWarningsTakeTheCapSlotsFailuresLeave(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	r := NewRegistry(3, clk.now)
+	r := NewRegistry(3, testRefusalGap, clk.now)
 
 	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
 		r.Record([]string{subnetA}, holdDown)
-		r.RecordCapacityLow([]string{subnetB, subnetC}, WarningHoldDown)
+		r.RecordCapacityLow([]string{subnetB, subnetC})
 		clk.advance(10 * time.Second)
 	}
 
@@ -397,12 +410,32 @@ func TestWarningsTakeTheCapSlotsFailuresLeave(t *testing.T) {
 	assert.Zero(t, dropped(t, r, dropReasonCap))
 }
 
-func TestWarningsAreSortedBeforeTheCapIsApplied(t *testing.T) {
+// A subnet in both kinds loses its warning before the cap is applied, so the slot it would have
+// taken goes to another subnet rather than being spent on a warning that is then dropped.
+func TestADedupedWarningDoesNotConsumeACapSlot(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	r := NewRegistry(1, clk.now)
+	r := NewRegistry(2, testRefusalGap, clk.now)
 
 	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
-		r.RecordCapacityLow([]string{subnetC, subnetA, subnetB}, WarningHoldDown)
+		r.Record([]string{subnetA}, holdDown)
+		r.RecordCapacityLow([]string{subnetA, subnetB, subnetC})
+		clk.advance(10 * time.Second)
+	}
+
+	// subnetA is failing, so its warning is suppressed. That leaves one slot for subnetB, the
+	// lowest-named of the remaining warnings. Capping first would have spent the slot on
+	// subnetA's warning and then discarded it, publishing no warning at all.
+	assert.Equal(t, []string{subnetA}, failures(t, r))
+	assert.Equal(t, []string{subnetB}, warnings(t, r))
+	assert.Equal(t, float64(1), dropped(t, r, dropReasonCap), "only subnetC was withheld by the cap")
+}
+
+func TestWarningsAreSortedBeforeTheCapIsApplied(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
+	r := NewRegistry(1, testRefusalGap, clk.now)
+
+	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
+		r.RecordCapacityLow([]string{subnetC, subnetA, subnetB})
 		clk.advance(10 * time.Second)
 	}
 	assert.Equal(t, []string{subnetA}, warnings(t, r), "the lowest-named warning is kept")
@@ -414,7 +447,7 @@ func TestMalformedWarningSubnetIDsAreRefused(t *testing.T) {
 	r, clk := newTestRegistry()
 	bad := []string{"", "subnet-", "subnet-NOTHEX", "vpc-0abcc2fe41543d2ea", "subnet-0abcc2fe41543d2ea extra"}
 	for elapsed := time.Duration(0); elapsed <= holdDown; elapsed += 10 * time.Second {
-		r.RecordCapacityLow(bad, WarningHoldDown)
+		r.RecordCapacityLow(bad)
 		clk.advance(10 * time.Second)
 	}
 
@@ -478,12 +511,12 @@ func TestTheInvalidWindowDoesNotDependOnCallOrder(t *testing.T) {
 		run  func(r *Registry)
 	}{
 		{"failure last", func(r *Registry) {
-			r.RecordCapacityLow([]string{"bad-warning"}, WarningHoldDown)
+			r.RecordCapacityLow([]string{"bad-warning"})
 			r.Record([]string{"bad-failure"}, holdDown)
 		}},
 		{"warning last", func(r *Registry) {
 			r.Record([]string{"bad-failure"}, holdDown)
-			r.RecordCapacityLow([]string{"bad-warning"}, WarningHoldDown)
+			r.RecordCapacityLow([]string{"bad-warning"})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -514,7 +547,7 @@ func TestTheInvalidWindowOutlastsTheFailuresWindow(t *testing.T) {
 // serve the whole endpoint a 500.
 func TestANegativeCapIsClampedRatherThanPanicking(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	r := NewRegistry(-1, clk.now)
+	r := NewRegistry(-1, testRefusalGap, clk.now)
 
 	assert.NotPanics(t, func() {
 		keepFailing(r, clk, holdDown, subnetA, subnetB)
@@ -530,17 +563,17 @@ func TestANegativeCapIsClampedRatherThanPanicking(t *testing.T) {
 func TestANilRegistryIsANoOpForWarnings(t *testing.T) {
 	var r *Registry
 	assert.NotPanics(t, func() {
-		r.RecordCapacityLow([]string{subnetA}, WarningHoldDown)
-		r.RecordCapacityLowIf(apiError(insufficientFreeAddresses), subnetA, WarningHoldDown)
-		r.ClearCapacityLow(subnetA)
+		r.RecordCapacityLow([]string{subnetA})
+		r.RecordCapacityLowIf(apiError(insufficientFreeAddresses), subnetA)
 		r.Record([]string{subnetA}, holdDown)
 	})
 }
 
 func TestRecordCapacityLowIgnoresAnEmptyList(t *testing.T) {
 	r, _ := newTestRegistry()
-	r.RecordCapacityLow(nil, WarningHoldDown)
-	assert.Equal(t, time.Duration(0), r.warningHoldDown, "an empty call does not set the hold-down")
+	r.RecordCapacityLow(nil)
+	assert.Empty(t, warnings(t, r), "an empty call records nothing")
+	assert.Equal(t, 0, series(r))
 }
 
 func TestConcurrentWarningRecordAndCollectDoNotRace(t *testing.T) {
@@ -550,7 +583,10 @@ func TestConcurrentWarningRecordAndCollectDoNotRace(t *testing.T) {
 		wg.Add(4)
 		go func() { defer wg.Done(); warn(r, subnetA, subnetB) }()
 		go func() { defer wg.Done(); record(r, subnetA) }()
-		go func() { defer wg.Done(); r.ClearCapacityLow(subnetB) }()
+		go func() {
+			defer wg.Done()
+			r.RecordCapacityLowIf(apiError(insufficientFreeAddresses), subnetB)
+		}()
 		go func() { defer wg.Done(); series(r) }()
 	}
 	wg.Wait()

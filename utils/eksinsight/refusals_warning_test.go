@@ -93,33 +93,23 @@ func TestWarningsSurviveClearingTheCard(t *testing.T) {
 	assert.Equal(t, []string{subnetA}, r.TakeWarnings(), "but subnet A is still low")
 }
 
-// The TTL only catches an entry nothing came back for.
-func TestAWarningNothingTakesExpires(t *testing.T) {
+// This is a hand-off, not a store: however long an entry sat here, it is handed over and the
+// registry's own window decides how long the subnet is reported.
+func TestAWarningIsHandedOverHoweverLongItSat(t *testing.T) {
 	r, clk := newTestRefusals()
 	r.RefusedAddAsWarningIf(apiError(insufficientFreeAddresses), subnetA)
 
-	clk.advance(refusalTTL + time.Second)
-	assert.Empty(t, r.TakeWarnings())
+	clk.advance(10 * time.Minute)
+	assert.Equal(t, []string{subnetA}, r.TakeWarnings(), "age is not this buffer's business")
 }
 
-func TestAWarningTakenInsideTheTTLIsReturned(t *testing.T) {
-	r, clk := newTestRefusals()
+// Taking forgets, so the registry receives each refusal once.
+func TestTakingAWarningForgetsIt(t *testing.T) {
+	r, _ := newTestRefusals()
 	r.RefusedAddAsWarningIf(apiError(insufficientFreeAddresses), subnetA)
+	require.Equal(t, []string{subnetA}, r.TakeWarnings())
 
-	clk.advance(refusalTTL - time.Second)
-	assert.Equal(t, []string{subnetA}, r.TakeWarnings())
-}
-
-// An expired entry is deleted, not just skipped, so a later call cannot return it.
-func TestAnExpiredWarningIsForgottenNotJustSkipped(t *testing.T) {
-	r, clk := newTestRefusals()
-	r.RefusedAddAsWarningIf(apiError(insufficientFreeAddresses), subnetA)
-
-	clk.advance(refusalTTL + time.Second)
-	require.Empty(t, r.TakeWarnings())
-
-	clk.t = clk.t.Add(-refusalTTL) // a clock that went backwards must not resurrect it
-	assert.Empty(t, r.TakeWarnings())
+	assert.Empty(t, r.TakeWarnings(), "the second call has nothing left")
 }
 
 func TestWarningsAndCardRefusalsAreIndependent(t *testing.T) {

@@ -66,6 +66,55 @@ func TestASubnetRefusedOnTheWayToAWorkingENIIsStillNoted(t *testing.T) {
 		"the subnet that could not take the ENI is still worth reporting")
 }
 
+// The whole of AllocENI: a subnet refuses, the next one supplies the ENI, the ENI attaches and
+// Cleared then empties the card. Only the warning is left to say the first subnet was short.
+func TestAWarningSurvivesAllocENIClearingTheCard(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+	refusals := freshRefusals(t)
+
+	subnets := &ec2.DescribeSubnetsOutput{
+		Subnets: []ec2types.Subnet{cniTagged(eniConfigSubnet), cniTagged(secondSubnet)},
+	}
+	mockEC2.EXPECT().DescribeSubnets(gomock.Any(), gomock.Any(), gomock.Any()).Return(subnets, nil)
+	mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil, noAddresses())
+	mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&ec2.CreateNetworkInterfaceOutput{
+			NetworkInterface: &ec2types.NetworkInterface{NetworkInterfaceId: aws.String("eni-ok")},
+		}, nil)
+
+	// attachENI picks a free device number off the instance, then attaches.
+	inUse := int32(0)
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{{
+			NetworkInterfaces: []ec2types.InstanceNetworkInterface{{
+				Attachment: &ec2types.InstanceNetworkInterfaceAttachment{DeviceIndex: &inUse},
+			}},
+		}}}}}, nil)
+	mockEC2.EXPECT().AttachNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&ec2.AttachNetworkInterfaceOutput{AttachmentId: aws.String("eni-attach-1")}, nil)
+	mockEC2.EXPECT().ModifyNetworkInterfaceAttribute(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil, nil)
+
+	cache := &EC2InstanceMetadataCache{
+		ec2SVC:             mockEC2,
+		imds:               TypedIMDS{testMetadata(nil)},
+		instanceType:       "c5n.18xlarge",
+		useSubnetDiscovery: true,
+		subnetID:           subnetID,
+		refusals:           refusals,
+	}
+
+	eniID, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	require.NoError(t, err)
+	require.Equal(t, "eni-ok", eniID)
+
+	assert.Empty(t, refusals.Recent(0), "the card got its ENI, so nothing is blocking it")
+	assert.Equal(t, []string{eniConfigSubnet}, refusals.TakeWarnings(),
+		"the subnet that could not take the ENI is still worth reporting")
+}
+
 func TestClearingTheCardLeavesTheWarning(t *testing.T) {
 	refusals := freshRefusals(t)
 	refusals.RefusedCardIf(noAddresses(), 0, eniConfigSubnet)

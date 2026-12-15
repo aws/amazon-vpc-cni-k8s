@@ -21,9 +21,9 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// refusalTTL is how long a refusal stays usable. Longer than the 2 minutes ipamd waits before
-// asking a refused subnet again, so a record stays fresh for as long as a shortage lasts.
-const refusalTTL = 150 * time.Second
+// staleMargin is how much longer than the caller's longest gap between asks a refusal stays
+// usable, so a pod failing while the caller waits still finds the subnet that refused.
+const staleMargin = 25 * time.Second
 
 // The EC2 error codes that mean a subnet could not supply what was asked of it. Which one
 // comes back depends on whether addresses or prefixes were requested.
@@ -38,12 +38,6 @@ type cardSubnet struct {
 	subnet string
 }
 
-// refusal is when a subnet was first and most recently refused for a card.
-type refusal struct {
-	firstSeen time.Time
-	lastSeen  time.Time
-}
-
 // Refusals records, per network card, the subnets EC2 refused when ipamd tried to grow that
 // card. A card's record is cleared once the card obtains addresses, prefixes or an ENI, so it
 // holds only refusals still blocking it. Safe for concurrent use.
@@ -52,21 +46,24 @@ type refusal struct {
 // subnet being low is a property of the subnet, not of the card that asked. Cleared leaves it
 // alone, so a card growing into one subnet does not retract what another subnet said.
 type Refusals struct {
-	mu             sync.Mutex
-	now            func() time.Time
-	perCard        map[cardSubnet]refusal
+	mu  sync.Mutex
+	now func() time.Time
+	// How long a refusal stays usable, from the caller's longest gap between asks.
+	ttl            time.Duration
+	perCard        map[cardSubnet]time.Time
 	warningSubnets map[string]time.Time
 }
 
 // NewRefusals returns an empty Refusals, reading the clock through now. A nil now means
-// time.Now.
-func NewRefusals(now func() time.Time) *Refusals {
+// time.Now. refusalGap is the longest the caller leaves between asks on a refused subnet.
+func NewRefusals(now func() time.Time, refusalGap time.Duration) *Refusals {
 	if now == nil {
 		now = time.Now
 	}
 	return &Refusals{
 		now:            now,
-		perCard:        map[cardSubnet]refusal{},
+		ttl:            refusalGap + staleMargin,
+		perCard:        map[cardSubnet]time.Time{},
 		warningSubnets: map[string]time.Time{},
 	}
 }
@@ -80,14 +77,7 @@ func (r *Refusals) RefusedCardIf(err error, card int, subnetID string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	key := cardSubnet{card: card, subnet: subnetID}
-	at := r.now()
-	entry, known := r.perCard[key]
-	if !known || at.Sub(entry.lastSeen) > refusalTTL {
-		entry.firstSeen = at
-	}
-	entry.lastSeen = at
-	r.perCard[key] = entry
+	r.perCard[cardSubnet{card: card, subnet: subnetID}] = r.now()
 }
 
 // RefusedAddAsWarningIf notes a subnet EC2 refused, for the capacity warning. Must be called at
@@ -104,8 +94,7 @@ func (r *Refusals) RefusedAddAsWarningIf(err error, subnetID string) {
 }
 
 // TakeWarnings returns the subnets refused since the last call and forgets them, so the registry
-// receives each refusal once and its own window decides how long it is reported. The TTL only
-// catches an entry nothing came back for.
+// receives each refusal once and its own window decides how long it is reported.
 func (r *Refusals) TakeWarnings() []string {
 	if r == nil {
 		return nil
@@ -113,12 +102,9 @@ func (r *Refusals) TakeWarnings() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := r.now()
 	taken := make([]string, 0, len(r.warningSubnets))
-	for subnet, at := range r.warningSubnets {
-		if now.Sub(at) <= refusalTTL {
-			taken = append(taken, subnet)
-		}
+	for subnet := range r.warningSubnets {
+		taken = append(taken, subnet)
 		delete(r.warningSubnets, subnet)
 	}
 	return taken
@@ -149,8 +135,8 @@ func (r *Refusals) Cleared(card int) {
 	}
 }
 
-// Recent returns the subnets refused within the last refusalTTL when ipamd tried to grow this
-// card. Older entries are forgotten.
+// Recent returns the subnets refused recently enough to still be usable when ipamd tried to grow
+// this card. Older entries are forgotten.
 func (r *Refusals) Recent(card int) []string {
 	if r == nil {
 		return nil
@@ -160,8 +146,8 @@ func (r *Refusals) Recent(card int) []string {
 
 	now := r.now()
 	recent := make([]string, 0, len(r.perCard))
-	for key, entry := range r.perCard {
-		if now.Sub(entry.lastSeen) > refusalTTL {
+	for key, at := range r.perCard {
+		if now.Sub(at) > r.ttl {
 			delete(r.perCard, key)
 			continue
 		}
@@ -176,6 +162,6 @@ func (r *Refusals) Recent(card int) []string {
 func (r *Refusals) Reset() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.perCard = map[cardSubnet]refusal{}
+	r.perCard = map[cardSubnet]time.Time{}
 	r.warningSubnets = map[string]time.Time{}
 }

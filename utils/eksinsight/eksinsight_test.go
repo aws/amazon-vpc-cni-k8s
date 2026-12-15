@@ -45,7 +45,7 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newTestRegistry() (*Registry, *fakeClock) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	return NewRegistry(DefaultMaxSubnets, clk.now), clk
+	return NewRegistry(DefaultMaxSubnets, testRefusalGap, clk.now), clk
 }
 
 // record notes one failed pod ADD naming the given subnets.

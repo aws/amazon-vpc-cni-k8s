@@ -11,12 +11,16 @@
 // express or implied. See the License for the specific language governing
 // permissions and limitations under the License.
 
-// Package eksinsight publishes the problems ipamd detects as the eks_insight gauge on
-// ipamd's metrics endpoint:
+// Package eksinsight publishes the problems ipamd detects as the eks_insight gauge on ipamd's
+// metrics endpoint. A subnet that cannot supply a pod address is reported as a failure, and one
+// EC2 refused while pods were still being served as a warning:
 //
 //	eks_insight{type="PodIPAllocationFailed",reason="InsufficientSubnetAddressCapacity",resource_subnet_id="subnet-0abc..."} 1
+//	eks_insight{type="PodIPAllocationAtRisk",reason="SubnetAddressRequestRefused",resource_subnet_id="subnet-0abc..."} 1
 //
-// A series is present while the problem is active and absent once it clears.
+// A series is present while the problem is active and absent once it clears. One subnet is
+// reported under one type at a time: while its pods are failing it is the failure, and its
+// warning is held back.
 package eksinsight
 
 import (
@@ -48,6 +52,10 @@ const (
 
 	// TypePodIPAllocationAtRisk means EC2 refused a subnet this node draws pod addresses from
 	// while pods were still being served, so nothing has broken yet.
+	//
+	// Under subnet discovery that includes a subnet the node holds no ENI in: ipamd tried it,
+	// was refused, and grew somewhere else instead. It is still a subnet the node draws from,
+	// and the cluster is still a subnet short of headroom.
 	TypePodIPAllocationAtRisk = "PodIPAllocationAtRisk"
 	// ReasonSubnetAddressRequestRefused names what EC2 did, not how full the subnet is. The
 	// node learns only that a request was refused: under prefix delegation a subnet with
@@ -70,19 +78,14 @@ const (
 )
 
 const (
-	// InsufficientCidrBackoff is how long ipamd waits before asking a refused subnet again. No
-	// refusal can be recorded during it, because ipamd makes no call. It mirrors ipamd's
-	// insufficientCidrErrorCooldown, and a test there asserts the two stay equal.
-	InsufficientCidrBackoff = 2 * time.Minute
-
 	// WarningHoldDown is how long refusals must span before a subnet is reported. Two refusals
 	// clear it, so a single refusal never publishes.
 	WarningHoldDown = 60 * time.Second
 
-	// WarningWindow is how long a subnet stays reported after its last refusal. It must outlast
-	// the backoff plus one pool-manager tick, or the next refusal lands after the run has ended
-	// and two refusals can never share one run.
-	WarningWindow = InsufficientCidrBackoff + 30*time.Second
+	// warningMargin is how much longer than the caller's longest gap between asks a subnet stays
+	// reported, so a refusal arriving at the end of that gap extends the run rather than
+	// starting a new one.
+	warningMargin = 25 * time.Second
 
 	// invalidWindow is how long a rejected label value stays counted in the dropped gauge. One
 	// map holds the values both kinds rejected, so this window belongs to neither kind.
@@ -122,9 +125,9 @@ type subnetState struct {
 	lastSeen  time.Time
 }
 
-// Registry holds the subnets that cannot currently supply a pod address and renders them as
-// the gauge. It is safe for concurrent use: CNI ADD handlers and the metrics endpoint touch
-// it from different goroutines.
+// Registry holds the subnets to report and renders them as the gauge: those that cannot supply
+// a pod address, and those EC2 refused while pods were still being served. It is safe for
+// concurrent use: CNI ADD handlers and the metrics endpoint touch it from different goroutines.
 //
 // The two kinds live in separate maps. A subnet can be in both at once, so one map keyed by
 // subnet alone would let each kind overwrite the other's timestamps.
@@ -140,8 +143,9 @@ type Registry struct {
 	// One entry per subnet that cannot supply a pod address.
 	errorSubnets map[string]subnetState
 
-	// How long a subnet must keep refusing ipamd before it is reported.
-	warningHoldDown time.Duration
+	// How long a subnet stays reported after the last refusal, from the caller's longest gap
+	// between asks.
+	warningWindow time.Duration
 	// One entry per subnet EC2 refused while pods were still being served.
 	warningSubnets map[string]subnetState
 
@@ -151,7 +155,9 @@ type Registry struct {
 
 // NewRegistry returns a Registry capped at maxSubnets, reading the clock through now. A nil
 // now means time.Now.
-func NewRegistry(maxSubnets int, now func() time.Time) *Registry {
+// refusalGap is the longest the caller leaves between asks on a refused subnet; a warning lasts
+// that plus a margin, so consecutive refusals share one run.
+func NewRegistry(maxSubnets int, refusalGap time.Duration, now func() time.Time) *Registry {
 	if now == nil {
 		now = time.Now
 	}
@@ -162,6 +168,7 @@ func NewRegistry(maxSubnets int, now func() time.Time) *Registry {
 	}
 	return &Registry{
 		maxSubnets:     maxSubnets,
+		warningWindow:  refusalGap + warningMargin,
 		now:            now,
 		errorSubnets:   map[string]subnetState{},
 		warningSubnets: map[string]subnetState{},
@@ -205,9 +212,12 @@ func (r *Registry) Record(subnets []string, holdDown time.Duration) {
 }
 
 // RecordCapacityLow notes that EC2 refused these subnets while pods were still being served.
-// A subnet already recorded has its last-seen time refreshed. holdDown comes from
-// WarningHoldDown.
-func (r *Registry) RecordCapacityLow(subnets []string, holdDown time.Duration) {
+// A subnet already recorded has its last-seen time refreshed.
+//
+// A subnet stops being reported when it stops refusing and that span lapses. There is no way to
+// end it sooner: a met ask only shows the subnet had as much as was asked for, never that it has
+// room to spare, so one cannot be taken as proof the shortage is over.
+func (r *Registry) RecordCapacityLow(subnets []string) {
 	if r == nil || len(subnets) == 0 {
 		return
 	}
@@ -216,28 +226,16 @@ func (r *Registry) RecordCapacityLow(subnets []string, holdDown time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.warningHoldDown = holdDown
-	r.note(r.warningSubnets, kept, invalid, WarningWindow)
+	r.note(r.warningSubnets, kept, invalid, r.warningWindow)
 }
 
 // RecordCapacityLowIf is RecordCapacityLow for one subnet. Does nothing unless err is EC2
 // reporting a shortage, so callers need not classify the error.
-func (r *Registry) RecordCapacityLowIf(err error, subnetID string, holdDown time.Duration) {
+func (r *Registry) RecordCapacityLowIf(err error, subnetID string) {
 	if r == nil || subnetID == "" || !isAddressShortage(err) {
 		return
 	}
-	r.RecordCapacityLow([]string{subnetID}, holdDown)
-}
-
-// ClearCapacityLow forgets this subnet's warning. Callers use it when the subnet supplied more
-// than one address or prefix at once, which a subnet short of capacity cannot do.
-func (r *Registry) ClearCapacityLow(subnetID string) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.warningSubnets, subnetID)
+	r.RecordCapacityLow([]string{subnetID})
 }
 
 // note records kept into states and invalid into r.invalid, refreshing last-seen times.
@@ -295,7 +293,7 @@ func (r *Registry) snapshot() []prometheus.Metric {
 
 	now := r.now()
 	publishable := r.publishableLocked(r.errorSubnets, r.errorHoldDown, r.errorWindow, now)
-	warnings := r.publishableLocked(r.warningSubnets, r.warningHoldDown, WarningWindow, now)
+	warnings := r.publishableLocked(r.warningSubnets, WarningHoldDown, r.warningWindow, now)
 
 	failing := make(map[string]struct{}, len(publishable))
 	for _, subnet := range publishable {
