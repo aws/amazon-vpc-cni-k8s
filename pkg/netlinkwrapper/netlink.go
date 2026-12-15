@@ -75,6 +75,8 @@ type NetLink interface {
 	RuleList(family int) ([]netlink.Rule, error)
 	// LinkSetMTU is equivalent to `ip link set dev $link mtu $mtu`
 	LinkSetMTU(link netlink.Link, mtu int) error
+	// ConntrackDeleteFilters deletes conntrack flows matching any of the filters and returns how many were deleted
+	ConntrackDeleteFilters(table netlink.ConntrackTableType, family netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error)
 }
 
 type netLink struct {
@@ -223,6 +225,16 @@ func (*netLink) LinkSetAlias(link netlink.Link, alias string) error {
 
 func (*netLink) LinkSetMTU(link netlink.Link, mtu int) error {
 	return netlink.LinkSetMTU(link, mtu)
+}
+
+func (*netLink) ConntrackDeleteFilters(table netlink.ConntrackTableType, family netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
+	var deleted uint
+	err := retryOnErrDumpInterrupted(func() error {
+		n, err := netlink.ConntrackDeleteFilters(table, family, filters...)
+		deleted += n
+		return err
+	})
+	return deleted, err
 }
 
 // IsNotExistsError returns true if the error type is syscall.ESRCH
