@@ -36,8 +36,6 @@ var _ = Describe("test warm target variables", func() {
 		var warmIPTarget, minIPTarget int
 
 		JustBeforeEach(func() {
-			var availPrefixes int
-
 			// Set the WARM IP TARGET
 			k8sUtils.AddEnvVarToDaemonSetAndWaitTillUpdated(f,
 				utils.AwsNodeName, utils.AwsNodeNamespace, utils.AwsNodeName,
@@ -49,6 +47,7 @@ var _ = Describe("test warm target variables", func() {
 
 			// We use Eventually to allow for IPAMD to reconcile it's state
 			Eventually(func(g Gomega) {
+				var availPrefixes int
 				// Query the EC2 Instance to get the list of available Prefixes on the instance
 				primaryInstance, err = f.CloudServices.
 					EC2().DescribeInstance(context.TODO(), aws.ToString(primaryInstance.InstanceId))
@@ -62,7 +61,7 @@ var _ = Describe("test warm target variables", func() {
 				// Validated avail IP equals the warm IP Size
 				prefixNeededForWarmIPTarget := ceil(warmIPTarget, 16)
 				prefixNeededForMinIPTarget := ceil(minIPTarget, 16)
-				Expect(availPrefixes).Should(Equal(Max(prefixNeededForWarmIPTarget, prefixNeededForMinIPTarget)))
+				g.Expect(availPrefixes).Should(Equal(Max(prefixNeededForWarmIPTarget, prefixNeededForMinIPTarget)))
 			}).WithTimeout(10 * time.Minute).WithPolling(10 * time.Second).Should(Succeed())
 		})
 
