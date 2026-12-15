@@ -2168,9 +2168,28 @@ func (c *IPAMContext) demandCardForPod(podKey string) int {
 	if len(stores) <= 1 {
 		return DefaultNetworkCardIndex
 	}
+	return stores[demandStoreIndex(podKey, len(stores))].GetNetworkCard()
+}
+
+// demandStoreIndex hashes a pod key to one index into the data store slice.
+func demandStoreIndex(podKey string, stores int) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(podKey))
-	return stores[int(h.Sum32()%uint32(len(stores)))].GetNetworkCard()
+	return int(h.Sum32() % uint32(stores))
+}
+
+// walkOrderForPod returns the data stores rotated so the pod's hashed card comes first.
+func (c *IPAMContext) walkOrderForPod(podKey string) []*datastore.DataStore {
+	stores := c.dataStoreAccess.DataStores
+	if len(stores) <= 1 || podKey == "" {
+		return stores
+	}
+	start := demandStoreIndex(podKey, len(stores))
+	ordered := make([]*datastore.DataStore, 0, len(stores))
+	for i := range stores {
+		ordered = append(ordered, stores[(start+i)%len(stores)])
+	}
+	return ordered
 }
 
 // recordDemandForRefusedAdd records the demand of one pod whose ADD was refused for want of an address. A pod

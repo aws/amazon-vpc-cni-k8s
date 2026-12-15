@@ -5569,3 +5569,93 @@ func TestInitHyperPodDisablesSubnetDiscovery(t *testing.T) {
 	assert.NoError(t, c.initHyperPod(context.Background(), "aws:///us-west-2a/sagemaker/cluster/hyperpod-abc-i-0abc123def4567890"))
 	assert.False(t, c.useSubnetDiscovery)
 }
+
+func cardOrder(stores []*datastore.DataStore) []int {
+	cards := make([]int, 0, len(stores))
+	for _, ds := range stores {
+		cards = append(cards, ds.GetNetworkCard())
+	}
+	return cards
+}
+
+func TestWalkOrderForPodStartsAtTheCardItsDemandIsRecordedOn(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	for i := 0; i < 200; i++ {
+		podKey := fmt.Sprintf("default/pod-%d", i)
+		order := cardOrder(c.walkOrderForPod(podKey))
+		assert.Equal(t, c.demandCardForPod(podKey), order[0],
+			"the walk has to begin on the card the pod grew an address on, or the address goes to whichever retry reaches card 0 first")
+	}
+}
+
+func TestWalkOrderForPodVisitsEveryCardExactlyOnce(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	for i := 0; i < 200; i++ {
+		order := cardOrder(c.walkOrderForPod(fmt.Sprintf("default/pod-%d", i)))
+		assert.ElementsMatch(t, []int{0, 1, 2, 3}, order,
+			"rotating the walk must not drop a card or visit one twice, or a pod can be refused while an address is free")
+	}
+}
+
+func TestWalkOrderForPodIsAContiguousRotation(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	for i := 0; i < 200; i++ {
+		order := cardOrder(c.walkOrderForPod(fmt.Sprintf("default/pod-%d", i)))
+		for j := 1; j < len(order); j++ {
+			assert.Equal(t, (order[j-1]+1)%len(order), order[j],
+				"the order must stay ascending from the start card and wrap, so the fallback after a refusal is the next card and not an arbitrary one")
+		}
+	}
+}
+
+func TestWalkOrderForPodIsStableAcrossRetries(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	first := cardOrder(c.walkOrderForPod("default/pod-a"))
+	for i := 0; i < 20; i++ {
+		assert.Equal(t, first, cardOrder(c.walkOrderForPod("default/pod-a")),
+			"every kubelet retry for one sandbox has to take the same order, or the demand it recorded is spent on a different card")
+	}
+}
+
+func TestWalkOrderForPodIsUnrotatedWithoutAPodKey(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 1, 2, 3)
+	assert.Equal(t, []int{0, 1, 2, 3}, cardOrder(c.walkOrderForPod("")),
+		"a request with no pod key recorded no demand, so it must keep the old card-0-first order")
+}
+
+func TestWalkOrderForPodIsUnrotatedOnASingleCardNode(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0)
+	assert.Equal(t, []int{0}, cardOrder(c.walkOrderForPod("default/pod-a")),
+		"one card has no rotation to do, and the single-card path must not allocate a new slice")
+}
+
+func TestWalkOrderForPodRotatesWithNonContiguousCardNumbers(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+
+	c := multiCardDemandContext(m, 0, 3)
+	for i := 0; i < 100; i++ {
+		podKey := fmt.Sprintf("default/pod-%d", i)
+		order := cardOrder(c.walkOrderForPod(podKey))
+		assert.ElementsMatch(t, []int{0, 3}, order)
+		assert.Equal(t, c.demandCardForPod(podKey), order[0])
+	}
+}

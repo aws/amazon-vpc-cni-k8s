@@ -213,7 +213,13 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 			return &failureResponse, nil
 		}
 
-		for _, ds := range s.ipamContext.dataStoreAccess.DataStores {
+		podKey := unfilledDemandKey(in.K8S_POD_NAMESPACE, in.K8S_POD_NAME, in.ContainerID)
+		walk := s.ipamContext.dataStoreAccess.DataStores
+		if ipsRequired == defaultIpPerPodRequired {
+			walk = s.ipamContext.walkOrderForPod(podKey)
+		}
+
+		for walkIndex, ds := range walk {
 			networkCard := ds.GetNetworkCard()
 			if ipsAllocated == ipsRequired {
 				break
@@ -240,7 +246,7 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 				}
 				// continue to look through other datastores till you are unable to find an IP address when ONLY 1 ip is required
 				// if the last datastore also return ErrNoAvailableIPInDataStore, return an error
-				if stderrors.Is(err, datastore.ErrNoAvailableIPInDataStore) && ipsRequired == defaultIpPerPodRequired && networkCard != len(s.ipamContext.dataStoreAccess.DataStores)-1 {
+				if stderrors.Is(err, datastore.ErrNoAvailableIPInDataStore) && ipsRequired == defaultIpPerPodRequired && walkIndex != len(walk)-1 {
 					continue
 				}
 				errors = multiErr.Append(errors, err)
@@ -258,7 +264,6 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 			ipsAllocated += 1
 		}
 
-		podKey := unfilledDemandKey(in.K8S_POD_NAMESPACE, in.K8S_POD_NAME, in.ContainerID)
 		if ipsAllocated < ipsRequired {
 			if len(starvedCards) > 0 {
 				s.ipamContext.recordDemandForRefusedAdd(podKey, ipsRequired)
