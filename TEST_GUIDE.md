@@ -5,6 +5,26 @@ Use this branch with an existing VPC Resource Controller (RC) or the
 The agent only patches its own active CNINode. The controller creates it.
 No Node label, CNI version check or new RBAC permission is required.
 
+## Full fix
+
+These ranges include the code and tests from each upstream base through the
+tested revision. The controller range includes PR #722 and all follow-up fixes.
+
+| Component | Upstream base | Full diff |
+| --- | --- | --- |
+| VPC Resource Controller | `aws/main` | [`98710fbf...213257b5`](https://github.com/Issacwww/amazon-vpc-resource-controller-k8s/compare/98710fbf543cbcc642a9ce2830636858fc8f49c0...213257b5da109cb7311d905579b67ee154a6568b) |
+| VPC CNI | `aws/master` | [`7fa551cd...ea85b94e`](https://github.com/Issacwww/amazon-vpc-cni-k8s/compare/7fa551cdf66e3f8dd680ddc61d979c69ba9b7141...ea85b94e9d5088dc7bcaaa5ddad9febabac95dc0) |
+
+## Test setup
+
+```bash
+git clone --single-branch --branch review/722-cninode-features \
+  https://github.com/Issacwww/amazon-vpc-cni-k8s.git cni-722
+cd cni-722
+git rev-parse HEAD
+git diff --stat 7fa551cd...HEAD
+```
+
 ## Local tests
 
 Use the Go toolchain specified in `go.mod`. On Linux, run from this checkout.
