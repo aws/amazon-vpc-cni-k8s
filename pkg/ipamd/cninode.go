@@ -27,7 +27,7 @@ import (
 )
 
 // Node names can be reused while the old instance and its CNINode still exist.
-func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, instanceID string, customNetworking bool) error {
+func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, instanceID string, customNetworking, canRequestTrunk bool) error {
 	key := client.ObjectKey{Name: nodeName}
 	var node corev1.Node
 	if err := k.Get(ctx, key, &node); err != nil {
@@ -46,6 +46,12 @@ func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, in
 		return nil
 	}
 	if cni.Spec.ManagedBy != "" && cni.Spec.ManagedBy != rc.ManagedByVPCResourceController {
+		return nil
+	}
+
+	if !canRequestTrunk && !lo.ContainsBy(cni.Spec.Features, func(f rc.Feature) bool {
+		return f.Name == rc.SecurityGroupsForPods
+	}) {
 		return nil
 	}
 

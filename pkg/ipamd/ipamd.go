@@ -1614,16 +1614,14 @@ func (c *IPAMContext) tryReconcileCNINodeFeatures(ctx context.Context) {
 	if !c.enablePodENI {
 		return
 	}
+	canRequestTrunk := true
 	if c.enableIPv4 {
 		ds := c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex)
 		limit := c.maxENI - c.unmanagedENI[DefaultNetworkCardIndex] - c.reservedENIs(DefaultNetworkCardIndex)
-		needsTrunk := ds.GetTrunkENI() == ""
-		if needsTrunk && ds.GetENIs() >= limit {
-			return
-		}
+		canRequestTrunk = ds.GetTrunkENI() != "" || ds.GetENIs() < limit
 	}
 
-	err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking)
+	err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking, canRequestTrunk)
 	if err != nil && !k8serror.IsNotFound(err) && !k8serror.IsConflict(err) {
 		podENIErrInc("tryEnableSecurityGroupsForPods")
 		log.Errorf("Failed to reconcile CNINode features: %v", err)

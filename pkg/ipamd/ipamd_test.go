@@ -2428,6 +2428,37 @@ func TestCNINodeRequiresTrunkCapacity(t *testing.T) {
 	require.Equal(t, []rcscheme.Feature{{Name: rcscheme.SecurityGroupsForPods}}, cni.Spec.Features)
 }
 
+func TestInheritedSGPRefreshesCustomNetworkingAtCapacity(t *testing.T) {
+	m := setup(t)
+	node, cni := featureObjects()
+	sgp := rcscheme.Feature{Name: rcscheme.SecurityGroupsForPods}
+	inherited := []rcscheme.Feature{sgp, {Name: rcscheme.CustomNetworking, Value: "config-a"}}
+	cni.Spec.Features = inherited
+	c := &IPAMContext{
+		awsClient:           m.awsutils,
+		k8sClient:           featureClient(t, node, cni).Build(),
+		myNodeName:          node.Name,
+		enableIPv4:          true,
+		useCustomNetworking: true,
+		maxENI:              1,
+		unmanagedENI:        []int{0},
+		dataStoreAccess:     testDatastore(),
+	}
+	ctx := t.Context()
+	key := client.ObjectKeyFromObject(node)
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	require.NoError(t, ds.AddENI(primaryENIid, 0, true, false, false, 0, ""))
+	c.tryReconcileCNINodeFeatures(ctx)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.Equal(t, inherited, cni.Spec.Features)
+
+	m.awsutils.EXPECT().GetInstanceID().Return("i-b")
+	c.enablePodENI = true
+	c.tryReconcileCNINodeFeatures(ctx)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.ElementsMatch(t, []rcscheme.Feature{sgp, {Name: rcscheme.CustomNetworking, Value: "config-b"}}, cni.Spec.Features)
+}
+
 func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -2462,7 +2493,15 @@ func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
 				m.awsutils.EXPECT().DescribeAllENIs(gomock.Any()).Return(awsutils.DescribeAllENIsResult{}, nil).AnyTimes()
 			}
 
+			old := cni.DeepCopy()
+			old.UID = "old"
+			old.OwnerReferences[0].UID = "node-a"
+			require.NoError(t, c.k8sClient.Create(t.Context(), old))
 			c.tryReconcileCNINodeFeatures(t.Context())
+			require.NoError(t, c.k8sClient.Get(t.Context(), client.ObjectKeyFromObject(node), old))
+			require.Empty(t, old.Spec.Features)
+			require.NoError(t, c.k8sClient.Delete(t.Context(), old))
+			cni.UID = "replacement"
 			require.NoError(t, c.k8sClient.Create(t.Context(), cni))
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*tc.interval)

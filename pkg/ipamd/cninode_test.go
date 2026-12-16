@@ -52,6 +52,7 @@ func TestReconcileCNINodeSkipsStaleTargets(t *testing.T) {
 		name   string
 		mutate func(*corev1.Node, *rc.CNINode)
 	}{
+		{"provider ID pending", func(n *corev1.Node, _ *rc.CNINode) { n.Spec.ProviderID = "" }},
 		{"previous instance", func(n *corev1.Node, _ *rc.CNINode) { n.Spec.ProviderID = "aws:///us-west-2a/i-a" }},
 		{"previous owner", func(_ *corev1.Node, c *rc.CNINode) { c.OwnerReferences[0].UID = "node-a" }},
 		{"different manager", func(_ *corev1.Node, c *rc.CNINode) { c.Spec.ManagedBy = rc.ManagedByEKSAutoMode }},
@@ -63,7 +64,7 @@ func TestReconcileCNINodeSkipsStaleTargets(t *testing.T) {
 			node, cni := featureObjects()
 			tc.mutate(node, cni)
 			k := featureClient(t, node, cni).Build()
-			require.NoError(t, reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", false))
+			require.NoError(t, reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", false, true))
 			require.NoError(t, k.Get(t.Context(), client.ObjectKeyFromObject(node), cni))
 			require.Empty(t, cni.Spec.Features)
 		})
@@ -88,7 +89,7 @@ func TestReconcileCNINodeFeatures(t *testing.T) {
 			return cl.Patch(ctx, obj, patch, opts...)
 		},
 	}).Build()
-	reconcile := func() error { return reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", true) }
+	reconcile := func() error { return reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", true, true) }
 	require.True(t, apierrors.IsNotFound(reconcile()))
 	require.NoError(t, k.Create(ctx, cni))
 	require.True(t, apierrors.IsConflict(reconcile()))
@@ -99,7 +100,7 @@ func TestReconcileCNINodeFeatures(t *testing.T) {
 	require.NoError(t, k.Update(ctx, cni))
 	require.NoError(t, reconcile())
 	require.Equal(t, 2, patches)
-	require.NoError(t, reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", false))
+	require.NoError(t, reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", false, true))
 	require.NoError(t, k.Get(ctx, client.ObjectKeyFromObject(node), cni))
 	require.ElementsMatch(t, []rc.Feature{other, sgp}, cni.Spec.Features)
 }
