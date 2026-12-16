@@ -52,7 +52,6 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/utils"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/eksinsight"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
-	rcv1alpha1 "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 )
 
 // The package ipamd is a long running daemon which manages a warm pool of available IP addresses.
@@ -717,31 +716,7 @@ func (c *IPAMContext) nodeInit(ctx context.Context) error {
 		}, 30*time.Second)
 	}
 
-	if c.useCustomNetworking {
-		// When custom networking is enabled and a valid ENIConfig is found, IPAMD patches the CNINode
-		// resource for this instance. The operation is safe as enabling/disabling custom networking
-		// requires terminating the previous instance.
-		eniConfigName, err := eniconfig.GetNodeSpecificENIConfigName(node)
-		if err == nil && eniConfigName != "default" {
-			// If Security Groups for Pods is enabled, the VPC Resource Controller must also know that Custom Networking is enabled
-			if c.enablePodENI {
-				err := c.AddFeatureToCNINode(ctx, rcv1alpha1.CustomNetworking, eniConfigName)
-				if err != nil {
-					log.Errorf("Failed to add feature custom networking into CNINode", err)
-					podENIErrInc("nodeInit")
-					return err
-				}
-				log.Infof("Enabled feature %s in CNINode for node %s if not existing", rcv1alpha1.CustomNetworking, c.myNodeName)
-			}
-		} else {
-			log.Errorf("No ENIConfig could be found for this node", err)
-		}
-	}
-
-	// Now that Custom Networking is (potentially) enabled, Security Groups for Pods can be enabled for IPv4 nodes.
-	if c.enablePodENI {
-		c.tryEnableSecurityGroupsForPods(ctx)
-	}
+	c.tryReconcileCNINodeFeatures(ctx)
 
 	if !c.disableENIProvisioning {
 		if c.enableIPv6 {
@@ -859,36 +834,35 @@ func (c *IPAMContext) StartNodeIPPoolManager(ctx context.Context) {
 	// For IPv6, if Security Groups for Pods is enabled, wait until trunk ENI is attached and add it to the datastore.
 	if c.enableIPv6 {
 		if c.enablePodENI && c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex).GetTrunkENI() == "" {
-			for !c.checkForTrunkENI(ctx) {
+			for ctx.Err() == nil && !c.checkForTrunkENI(ctx) {
 				time.Sleep(ipPoolMonitorInterval)
+				c.tryReconcileCNINodeFeatures(ctx)
 			}
 		}
-		for {
+		for ctx.Err() == nil {
 			time.Sleep(wait.Jitter(nodeIPPoolReconcileInterval, 0.5))
+			c.tryReconcileCNINodeFeatures(ctx)
 			c.tryIPv6DatastoreSelfHeal(ctx)
 		}
+		return
 	}
 
 	log.Infof("IP pool manager - max pods: %d, warm IP target: %d, warm prefix target: %d, warm ENI target: %d, minimum IP target: %d",
 		c.maxPods, c.warmIPTarget, c.warmPrefixTarget, c.warmENITarget, c.minimumIPTarget)
 	sleepDuration := ipPoolMonitorInterval / 2
 
-	for {
+	for ctx.Err() == nil {
 		if !c.disableENIProvisioning {
 			time.Sleep(sleepDuration)
 			c.updateIPPoolIfRequired(ctx)
 		}
 		time.Sleep(sleepDuration)
+		c.tryReconcileCNINodeFeatures(ctx)
 		c.nodeIPPoolReconcile(ctx, nodeIPPoolReconcileInterval)
 	}
 }
 
 func (c *IPAMContext) updateIPPoolIfRequired(ctx context.Context) {
-	// When IPv4 Security Groups for Pods is configured, do not write to CNINode until there is room for a trunk ENI
-	if c.enablePodENI && c.enableIPv4 && c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex).GetTrunkENI() == "" {
-		c.tryEnableSecurityGroupsForPods(ctx)
-	}
-
 	isScaleDownExecuted := false
 	for networkCard, decisions := range c.isDatastorePoolTooLow() {
 		// Each iteration, log the current datastore IP stats
@@ -1636,20 +1610,23 @@ func (c *IPAMContext) logPoolStats(dataStoreStats *datastore.DataStoreStats, net
 	log.Debugf("%s %d: %s, c.maxIPsPerENI = %d", prefix, networkCard, dataStoreStats, c.maxIPsPerENI)
 }
 
-func (c *IPAMContext) tryEnableSecurityGroupsForPods(ctx context.Context) {
-	// For IPv4, check that there is room for a trunk ENI before patching CNINode CRD. We only check on the Default Network Card
-	if c.enableIPv4 && (c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex).GetENIs() >= (c.maxENI - c.unmanagedENI[DefaultNetworkCardIndex] - c.reservedENIs(DefaultNetworkCardIndex))) {
-		log.Error("No slot available for a trunk ENI to be attached.")
+func (c *IPAMContext) tryReconcileCNINodeFeatures(ctx context.Context) {
+	if !c.enablePodENI {
 		return
 	}
+	if c.enableIPv4 {
+		ds := c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex)
+		// An attached trunk already occupies its slot.
+		limit := c.maxENI - c.unmanagedENI[DefaultNetworkCardIndex] - c.reservedENIs(DefaultNetworkCardIndex)
+		if ds.GetTrunkENI() == "" && ds.GetENIs() >= limit {
+			return
+		}
+	}
 
-	// Signal to the VPC Resource Controller that Security Groups for Pods is enabled
-	err := c.AddFeatureToCNINode(ctx, rcv1alpha1.SecurityGroupsForPods, "")
-	if err != nil {
+	err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking)
+	if err != nil && !k8serror.IsNotFound(err) && !k8serror.IsConflict(err) {
 		podENIErrInc("tryEnableSecurityGroupsForPods")
-		log.Errorf("Failed to add SGP feature to CNINode resource", err)
-	} else {
-		log.Infof("Successfully added feature %s to CNINode if not existing", rcv1alpha1.SecurityGroupsForPods)
+		log.Errorf("Failed to reconcile CNINode features: %v", err)
 	}
 }
 
@@ -2963,44 +2940,6 @@ func (c *IPAMContext) isConfigValid() bool {
 	}
 
 	return true
-}
-
-func (c *IPAMContext) AddFeatureToCNINode(ctx context.Context, featureName rcv1alpha1.FeatureName, featureValue string) error {
-	cniNode := &rcv1alpha1.CNINode{}
-	if err := c.k8sClient.Get(ctx, types.NamespacedName{Name: c.myNodeName}, cniNode); err != nil {
-		return err
-	}
-
-	if lo.ContainsBy(cniNode.Spec.Features, func(addedFeature rcv1alpha1.Feature) bool {
-		return featureName == addedFeature.Name && featureValue == addedFeature.Value
-	}) {
-		return nil
-	}
-
-	newCNINode := cniNode.DeepCopy()
-	newFeature := rcv1alpha1.Feature{
-		Name:  featureName,
-		Value: featureValue,
-	}
-
-	if lo.ContainsBy(cniNode.Spec.Features, func(addedFeature rcv1alpha1.Feature) bool {
-		return featureName == addedFeature.Name
-	}) {
-		// this should happen when user updated eniConfig name
-		// aws-node restarted and CNINode need to be updated if node wasn't terminated
-		// we need groom old features here
-		newCNINode.Spec.Features = []rcv1alpha1.Feature{}
-		for _, oldFeature := range cniNode.Spec.Features {
-			if oldFeature.Name == featureName {
-				continue
-			} else {
-				newCNINode.Spec.Features = append(newCNINode.Spec.Features, oldFeature)
-			}
-		}
-	}
-
-	newCNINode.Spec.Features = append(newCNINode.Spec.Features, newFeature)
-	return c.k8sClient.Patch(ctx, newCNINode, client.MergeFromWithOptions(cniNode, client.MergeFromWithOptimisticLock{}))
 }
 
 // SetAPIServerConnectivity updates the API server connectivity status and reconfigures
