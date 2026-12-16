@@ -82,7 +82,6 @@ func TestReconcileCNINodeFeatures(t *testing.T) {
 		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			patches++
 			if patches == 1 {
-				// Another writer changed the object after aws-node read it.
 				cni.Labels = map[string]string{"changed": "true"}
 				require.NoError(t, cl.Update(ctx, cni))
 			}
