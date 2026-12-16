@@ -2462,7 +2462,6 @@ func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
 				m.awsutils.EXPECT().DescribeAllENIs(gomock.Any()).Return(awsutils.DescribeAllENIsResult{}, nil).AnyTimes()
 			}
 
-			// The controller creates the replacement after the startup attempt.
 			c.tryReconcileCNINodeFeatures(t.Context())
 			require.NoError(t, c.k8sClient.Create(t.Context(), cni))
 			synctest.Test(t, func(t *testing.T) {

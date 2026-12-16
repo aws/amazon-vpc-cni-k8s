@@ -1616,9 +1616,9 @@ func (c *IPAMContext) tryReconcileCNINodeFeatures(ctx context.Context) {
 	}
 	if c.enableIPv4 {
 		ds := c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex)
-		// An attached trunk already occupies its slot.
 		limit := c.maxENI - c.unmanagedENI[DefaultNetworkCardIndex] - c.reservedENIs(DefaultNetworkCardIndex)
-		if ds.GetTrunkENI() == "" && ds.GetENIs() >= limit {
+		needsTrunk := ds.GetTrunkENI() == ""
+		if needsTrunk && ds.GetENIs() >= limit {
 			return
 		}
 	}
