@@ -75,8 +75,8 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	// We will not be vending out this as a separate plugin by itself, and it is only intended to be used as a
 	// chained plugin to VPC CNI. We only need this plugin to kick in if egress is enabled in VPC CNI. So, the
 	// value of an env variable in VPC CNI determines whether this plugin should be enabled and this is an attempt to
-	// pass through the variable configured in VPC CNI.
-	if ec.NetConf.Enabled != "true" {
+	// pass through the variable configured in VPC CNI. A pod can also opt out of IPv4 egress with an annotation.
+	if ec.NetConf.Enabled != "true" || ec.podOptedOutOfV4Egress() {
 		return types.PrintResult(ec.Result, ec.NetConf.CNIVersion)
 	}
 

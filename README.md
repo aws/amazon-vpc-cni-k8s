@@ -716,6 +716,8 @@ Note that enabling/disabling this feature only affects whether newly created pod
 
 The value set in `POD_MTU` / `AWS_VPC_ENI_MTU` is used to configure the MTU size of egress interface.
 
+To disable IPv4 egress for individual pods only, see [Disabling IPv4 egress per pod](#disabling-ipv4-egress-per-pod).
+
 #### `IP_COOLDOWN_PERIOD` (v1.15.0+)
 
 Type: Integer as a String
@@ -788,6 +790,17 @@ Note -
 Downgrade considerations
 1. If the feature is enabled and you plan to downgrade the plugin from v1.20.0+, ensure that all multi-homed pods are removed first to prevent IP leaks and then set the `ENABLE_MULTI_NIC` to `false`.
 2. Drain and remove the nodes to clean up any additional ENIs created by the Amazon VPC CNI plugin on network cards with index > 0
+
+#### Disabling IPv4 egress per pod
+
+In an IPv6 cluster with `ENABLE_V4_EGRESS` set to `true` (default), the `k8s.amazonaws.com/enableV4Egress: "false"` annotation disables IPv4 egress for a pod: the pod is created without the `v4if0` interface and has IPv6 connectivity only.
+
+Note -
+1. The annotation is read when the pod is created. Changing it on a running pod has no effect.
+2. Setting the annotation to `"true"` does not enable IPv4 egress when `ENABLE_V4_EGRESS` is `false`. Values that are not a boolean are ignored.
+3. The annotation has no effect in IPv4 clusters or on pods using the host network.
+4. The container runtime, and any parent CNI plugin, must forward the `io.kubernetes.cri.pod-annotations` capability to `egress-cni`. Otherwise the annotation is ignored. containerd forwards it; Multus v4.1.4 does not.
+5. If you override the default `10-aws.conflist`, add `"capabilities": {"io.kubernetes.cri.pod-annotations": true}` to the `egress-cni` plugin. Without it, the annotation is ignored. With the Helm chart, also restart the DaemonSet after changing `cniConfig.fileContents`, because the file is copied to the node only when its pods start. For a default install, run `kubectl rollout restart daemonset aws-node -n kube-system`; otherwise use your DaemonSet name and namespace. If `updateStrategy` is `OnDelete`, delete the pods instead.
 
 ### VPC CNI Feature Matrix
 
