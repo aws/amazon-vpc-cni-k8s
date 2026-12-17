@@ -407,7 +407,7 @@ func TestAWSGetFreeDeviceNumberOnErr(t *testing.T) {
 	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any()).Return(nil, errors.New("error on DescribeInstances"))
 
 	cache := &EC2InstanceMetadataCache{ec2SVC: mockEC2}
-	_, err := cache.awsGetFreeDeviceNumber(context.Background(), 0)
+	_, err := cache.awsGetFreeDeviceNumber(context.Background(), 0, nil)
 	assert.Error(t, err)
 }
 
@@ -433,7 +433,7 @@ func TestAWSGetFreeDeviceNumberNoDevice(t *testing.T) {
 	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(result, nil)
 
 	cache := &EC2InstanceMetadataCache{ec2SVC: mockEC2}
-	_, err := cache.awsGetFreeDeviceNumber(context.Background(), 0)
+	_, err := cache.awsGetFreeDeviceNumber(context.Background(), 0, nil)
 	assert.Error(t, err)
 }
 
@@ -932,7 +932,7 @@ func TestAllocENI(t *testing.T) {
 		useSubnetDiscovery: true,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 	assert.NoError(t, err)
 }
 
@@ -1029,7 +1029,7 @@ func TestAllocENIHyperPod(t *testing.T) {
 		},
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 	assert.NoError(t, err)
 }
 
@@ -1045,7 +1045,7 @@ func TestAttachENIHyperPodNonDefaultNetworkCard(t *testing.T) {
 		sagemakerMeta: sagemakerMetadata{isHyperPod: true, sagemakerSVC: mockSM},
 	}
 
-	_, err := cache.attachENI(context.Background(), eniID, 1)
+	_, err := cache.attachENI(context.Background(), eniID, 1, 0)
 	assert.Error(t, err)
 }
 
@@ -1055,26 +1055,8 @@ func TestAllocENINoFreeDevice(t *testing.T) {
 
 	mockMetadata := testMetadata(nil)
 
-	ipAddressCount := int32(100)
-	subnetResult := &ec2.DescribeSubnetsOutput{
-		Subnets: []ec2types.Subnet{{
-			AvailableIpAddressCount: &ipAddressCount,
-			SubnetId:                aws.String(subnetID),
-			Tags: []ec2types.Tag{
-				{
-					Key:   aws.String("kubernetes.io/role/cni"),
-					Value: aws.String("1"),
-				},
-			},
-		}},
-	}
-	mockEC2.EXPECT().DescribeSubnets(gomock.Any(), gomock.Any(), gomock.Any()).Return(subnetResult, nil)
-
-	cureniID := eniID
-	eni := ec2.CreateNetworkInterfaceOutput{NetworkInterface: &ec2types.NetworkInterface{NetworkInterfaceId: &cureniID}}
-	mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(&eni, nil)
-
-	// test no free index
+	// test no free index. The device index is picked before the ENI is created, so no
+	// DescribeSubnets/CreateNetworkInterface/DeleteNetworkInterface calls are expected.
 	ec2ENIs := make([]ec2types.InstanceNetworkInterface, 0)
 
 	for i := 0; i < maxENIs; i++ {
@@ -1087,7 +1069,6 @@ func TestAllocENINoFreeDevice(t *testing.T) {
 	}
 
 	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(result, nil)
-	mockEC2.EXPECT().DeleteNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 
 	cache := &EC2InstanceMetadataCache{
 		ec2SVC:             mockEC2,
@@ -1096,7 +1077,7 @@ func TestAllocENINoFreeDevice(t *testing.T) {
 		useSubnetDiscovery: true,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 	assert.Error(t, err)
 }
 
@@ -1150,8 +1131,230 @@ func TestAllocENIMaxReached(t *testing.T) {
 		useSubnetDiscovery: true,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 	assert.Error(t, err)
+}
+
+// pendingENIID is a secondary ENI the tests treat as pending.
+const pendingENIID = "eni-pending01"
+
+// ownENIDescription is the description ipamd gives ENIs it creates for the test instance.
+const ownENIDescription = eniDescriptionPrefix + instanceID
+
+// testENI describes one ENI attachment in a DescribeInstances result.
+type testENI struct {
+	id          string
+	description string
+	card        int32
+	device      int32
+	status      ec2types.AttachmentStatus
+}
+
+// instanceWithENIs builds a DescribeInstances result containing the given ENI attachments.
+func instanceWithENIs(enis ...testENI) *ec2.DescribeInstancesOutput {
+	out := make([]ec2types.InstanceNetworkInterface, 0, len(enis))
+	for _, e := range enis {
+		out = append(out, ec2types.InstanceNetworkInterface{
+			NetworkInterfaceId: aws.String(e.id),
+			Description:        aws.String(e.description),
+			Attachment: &ec2types.InstanceNetworkInterfaceAttachment{
+				NetworkCardIndex: aws.Int32(e.card),
+				DeviceIndex:      aws.Int32(e.device),
+				Status:           e.status,
+			},
+		})
+	}
+	return &ec2.DescribeInstancesOutput{
+		Reservations: []ec2types.Reservation{{Instances: []ec2types.Instance{{NetworkInterfaces: out}}}},
+	}
+}
+
+// primaryAttached is the node's primary ENI, attached at device index 0 on network card 0.
+var primaryAttached = testENI{id: primaryeniID, card: 0, device: 0, status: ec2types.AttachmentStatusAttached}
+
+// expectFreeDeviceIndex mocks the DescribeInstances call AllocENI makes before creating the ENI,
+// with only the primary ENI attached so a device index is free.
+func expectFreeDeviceIndex(mockEC2 *mock_ec2wrapper.MockEC2) {
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(primaryAttached), nil)
+}
+
+func newPendingENITestCache(mockEC2 *mock_ec2wrapper.MockEC2) *EC2InstanceMetadataCache {
+	return &EC2InstanceMetadataCache{ec2SVC: mockEC2, instanceType: "m5.xlarge", instanceID: instanceID}
+}
+
+// TestAllocENIPendingAttachment covers issue #3985: when an ENI this node created is still attaching
+// (e.g. the shared EBS/ENI attachment limit is full), AllocENI must not create another ENI.
+// No CreateNetworkInterface/AttachNetworkInterface expectations are set, so any such call fails the test.
+func TestAllocENIPendingAttachment(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttaching},
+	), nil)
+
+	_, err := newPendingENITestCache(mockEC2).AllocENI(context.Background(), nil, "", 5, 0, []string{primaryeniID})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "still attaching")
+}
+
+// TestAllocENIUnadoptedAttachedENI covers issue #3985: once the pending ENI is attached but ipamd has not
+// added it to the datastore yet, AllocENI must still not create another ENI.
+func TestAllocENIUnadoptedAttachedENI(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	_, err := newPendingENITestCache(mockEC2).AllocENI(context.Background(), nil, "", 5, 0, []string{primaryeniID})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "not yet added to the datastore")
+}
+
+// TestAWSGetFreeDeviceNumberAdoptedENIDoesNotBlock checks that an ENI this node created that is already
+// in the datastore does not block allocation.
+func TestAWSGetFreeDeviceNumberAdoptedENIDoesNotBlock(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	device, err := newPendingENITestCache(mockEC2).awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID, pendingENIID})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, device)
+}
+
+// TestAWSGetFreeDeviceNumberIgnoresOtherENIs checks that ENIs not created by ipamd for this node (for
+// example a trunk ENI, or an ENI created for another instance) never block allocation, whatever their state.
+func TestAWSGetFreeDeviceNumberIgnoresOtherENIs(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: "eni-trunk", description: "trunk eni", card: 0, device: 1, status: ec2types.AttachmentStatusAttaching},
+		testENI{id: "eni-other", description: eniDescriptionPrefix + "i-someotherinstance", card: 0, device: 2, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	device, err := newPendingENITestCache(mockEC2).awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID})
+	assert.NoError(t, err)
+	assert.Equal(t, 3, device)
+}
+
+// TestAWSGetFreeDeviceNumberIgnoresUnmanagedENI checks that an unmanaged ENI, which ipamd never adds to
+// the datastore, does not block allocation.
+func TestAWSGetFreeDeviceNumberIgnoresUnmanagedENI(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	cache := newPendingENITestCache(mockEC2)
+	cache.SetUnmanagedENIs([]string{pendingENIID})
+	device, err := cache.awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, device)
+}
+
+// TestAWSGetFreeDeviceNumberUnadoptedTimeout checks that AllocENI stops waiting for an attached ENI that
+// has not been added to the datastore within unadoptedENITimeout, so it cannot block allocation for good.
+func TestAWSGetFreeDeviceNumberUnadoptedTimeout(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	cache := newPendingENITestCache(mockEC2)
+	cache.unadoptedENIs = map[int]map[string]time.Time{0: {pendingENIID: time.Now().Add(-unadoptedENITimeout - time.Second)}}
+	device, err := cache.awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID})
+	assert.NoError(t, err)
+	assert.Equal(t, 2, device)
+}
+
+// TestAWSGetFreeDeviceNumberForgetsAdoptedENI checks that once the pending ENI is in the datastore, its
+// timer is dropped, so a later unadopted state for the same ENI starts a fresh timeout.
+func TestAWSGetFreeDeviceNumberForgetsAdoptedENI(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	result := instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+	)
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(result, nil).Times(2)
+
+	cache := newPendingENITestCache(mockEC2)
+	_, err := cache.awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID})
+	assert.Error(t, err)
+	assert.Contains(t, cache.unadoptedENIs[0], pendingENIID)
+
+	_, err = cache.awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID, pendingENIID})
+	assert.NoError(t, err)
+	assert.NotContains(t, cache.unadoptedENIs[0], pendingENIID)
+}
+
+// TestAllocENIDeviceIndicesFull covers issue #3985: when every device index allowed for the network
+// card is in use, AllocENI must fail without creating (and then deleting) an ENI.
+func TestAllocENIDeviceIndicesFull(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	// m5.xlarge allows 4 ENIs on network card 0.
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: "eni-1", card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+		testENI{id: "eni-2", card: 0, device: 2, status: ec2types.AttachmentStatusAttached},
+		testENI{id: "eni-3", card: 0, device: 3, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	_, err := newPendingENITestCache(mockEC2).AllocENI(context.Background(), nil, "", 5, 0, nil)
+	assert.Error(t, err)
+}
+
+// TestAWSGetFreeDeviceNumberCappedAtCardLimit checks the device index search stops at the
+// network card's ENI limit instead of maxENIs.
+func TestAWSGetFreeDeviceNumberCappedAtCardLimit(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: "eni-1", card: 0, device: 1, status: ec2types.AttachmentStatusAttached},
+		testENI{id: "eni-2", card: 0, device: 2, status: ec2types.AttachmentStatusAttached},
+		testENI{id: "eni-3", card: 0, device: 3, status: ec2types.AttachmentStatusAttached},
+	), nil)
+
+	_, err := newPendingENITestCache(mockEC2).awsGetFreeDeviceNumber(context.Background(), 0, nil)
+	assert.Error(t, err)
+}
+
+// TestAWSGetFreeDeviceNumberIgnoresAttachingOnOtherCard checks that a pending ENI on a different
+// network card does not block allocation on this card.
+func TestAWSGetFreeDeviceNumberIgnoresAttachingOnOtherCard(t *testing.T) {
+	ctrl, mockEC2 := setup(t)
+	defer ctrl.Finish()
+
+	mockEC2.EXPECT().DescribeInstances(gomock.Any(), gomock.Any(), gomock.Any()).Return(instanceWithENIs(
+		primaryAttached,
+		testENI{id: pendingENIID, description: ownENIDescription, card: 1, device: 0, status: ec2types.AttachmentStatusAttaching},
+	), nil)
+
+	device, err := newPendingENITestCache(mockEC2).awsGetFreeDeviceNumber(context.Background(), 0, []string{primaryeniID})
+	assert.NoError(t, err)
+	assert.Equal(t, 1, device)
 }
 
 func TestAllocENIWithIPAddresses(t *testing.T) {
@@ -1199,7 +1402,7 @@ func TestAllocENIWithIPAddresses(t *testing.T) {
 	mockEC2.EXPECT().ModifyNetworkInterfaceAttribute(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 
 	cache := &EC2InstanceMetadataCache{ec2SVC: mockEC2, instanceType: "c5n.18xlarge", useSubnetDiscovery: true}
-	_, err := cache.AllocENI(context.Background(), nil, subnetID, 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, subnetID, 5, 0, nil)
 	assert.NoError(t, err)
 
 	// when required IP numbers(50) is higher than ENI's limit(49)
@@ -1209,7 +1412,7 @@ func TestAllocENIWithIPAddresses(t *testing.T) {
 	mockEC2.EXPECT().AttachNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(attachResult, nil)
 	mockEC2.EXPECT().ModifyNetworkInterfaceAttribute(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 	cache = &EC2InstanceMetadataCache{ec2SVC: mockEC2, instanceType: "c5n.18xlarge", useSubnetDiscovery: true}
-	_, err = cache.AllocENI(context.Background(), nil, subnetID, 49, 0)
+	_, err = cache.AllocENI(context.Background(), nil, subnetID, 49, 0, nil)
 	assert.NoError(t, err)
 }
 
@@ -1236,6 +1439,7 @@ func TestAllocENIWithIPAddressesAlreadyFull(t *testing.T) {
 
 	retErr := &smithy.GenericAPIError{Code: "PrivateIpAddressLimitExceeded", Message: "Too many IPs already allocated"}
 	mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, retErr)
+	expectFreeDeviceIndex(mockEC2)
 
 	cache := &EC2InstanceMetadataCache{
 		ec2SVC:             mockEC2,
@@ -1243,7 +1447,7 @@ func TestAllocENIWithIPAddressesAlreadyFull(t *testing.T) {
 		instanceType:       "t3.xlarge",
 		useSubnetDiscovery: true,
 	}
-	_, err := cache.AllocENI(context.Background(), nil, "", 14, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 14, 0, nil)
 	assert.Error(t, err)
 }
 
@@ -1299,7 +1503,7 @@ func TestAllocENIWithPrefixAddresses(t *testing.T) {
 		enablePrefixDelegation: true,
 		useSubnetDiscovery:     true,
 	}
-	_, err := cache.AllocENI(context.Background(), nil, subnetID, 1, 0)
+	_, err := cache.AllocENI(context.Background(), nil, subnetID, 1, 0, nil)
 	assert.NoError(t, err)
 }
 
@@ -1326,6 +1530,7 @@ func TestAllocENIWithPrefixesAlreadyFull(t *testing.T) {
 
 	retErr := &smithy.GenericAPIError{Code: "PrivateIpAddressLimitExceeded", Message: "Too many IPs already allocated"}
 	mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, retErr)
+	expectFreeDeviceIndex(mockEC2)
 
 	cache := &EC2InstanceMetadataCache{
 		ec2SVC:                 mockEC2,
@@ -1334,7 +1539,7 @@ func TestAllocENIWithPrefixesAlreadyFull(t *testing.T) {
 		enablePrefixDelegation: true,
 		useSubnetDiscovery:     true,
 	}
-	_, err := cache.AllocENI(context.Background(), nil, "", 1, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 1, 0, nil)
 	assert.Error(t, err)
 }
 
@@ -3492,6 +3697,10 @@ func TestAllocENIWithSubnetExclusion(t *testing.T) {
 				mockEC2.EXPECT().DescribeSubnets(gomock.Any(), gomock.Any()).Return(primarySubnetResult, nil)
 			}
 
+			if tt.expectError {
+				expectFreeDeviceIndex(mockEC2)
+			}
+
 			if !tt.expectError {
 				// Setup successful ENI creation
 				cureniID := eniID
@@ -3523,7 +3732,7 @@ func TestAllocENIWithSubnetExclusion(t *testing.T) {
 				subnetID:           subnetID,
 			}
 
-			_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+			_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 			if tt.expectError {
 				assert.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errorContains)
@@ -3670,6 +3879,10 @@ func TestAllocENIWithSubnetDiscoveryIPv6(t *testing.T) {
 				mockEC2.EXPECT().DescribeSubnets(gomock.Any(), gomock.Any(), gomock.Any()).Return(subnetResult, nil)
 			}
 
+			if tt.expectError {
+				expectFreeDeviceIndex(mockEC2)
+			}
+
 			if !tt.expectError {
 				// Setup successful ENI creation
 				mockEC2.EXPECT().CreateNetworkInterface(gomock.Any(), gomock.Any(), gomock.Any()).Return(
@@ -3714,7 +3927,7 @@ func TestAllocENIWithSubnetDiscoveryIPv6(t *testing.T) {
 				mockEC2.EXPECT().ModifyNetworkInterfaceAttribute(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 			}
 
-			eniID, err := ins.AllocENI(context.Background(), nil, "", 5, 0)
+			eniID, err := ins.AllocENI(context.Background(), nil, "", 5, 0, nil)
 
 			if tt.expectError {
 				assert.Error(t, err)
@@ -3754,6 +3967,7 @@ func TestAllocENIWithSubnetDiscoveryFailure(t *testing.T) {
 		},
 	}
 	mockEC2.EXPECT().DescribeSubnets(gomock.Any(), gomock.Any()).Return(primarySubnetResult, nil)
+	expectFreeDeviceIndex(mockEC2)
 
 	cache := &EC2InstanceMetadataCache{
 		ec2SVC:             mockEC2,
@@ -3763,7 +3977,7 @@ func TestAllocENIWithSubnetDiscoveryFailure(t *testing.T) {
 		subnetID:           subnetID,
 	}
 
-	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0)
+	_, err := cache.AllocENI(context.Background(), nil, "", 5, 0, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "primary subnet is tagged with kubernetes.io/role/cni=0")
 }
