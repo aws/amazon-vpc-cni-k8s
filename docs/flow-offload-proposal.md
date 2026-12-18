@@ -101,14 +101,17 @@ table inet aws-cni-flowoffload {
 | kube-proxy, iptables and nftables modes: ClusterIP, NodePort (Local and Cluster) to a pod on a secondary ENI, hairpin | Offloaded; replies leave the right ENI |
 | VPC CNI SNAT, custom networking, prefix delegation, multi-NIC, NLB IP and instance targets | Offloaded |
 | NetworkPolicy via the network policy agent (standard and strict mode) or chained Cilium (Kubernetes NetworkPolicy, CiliumNetworkPolicy, L7) | Opted-in pods behave exactly like plain pods |
-| AL2023 and Bottlerocket (6.12), AL2 (5.10); IPv6 clusters | Works; on IPv6, flow offload disables itself |
+| Idle connections (no TCP keepalive), up to 30 min, on every path above including SNAT egress | Resume normally on AL2023 6.12 |
+| AL2023 and Bottlerocket (6.12); IPv6 clusters | Works; on IPv6, flow offload disables itself |
+| AL2 (kernel 5.10) | Not supported (limitation 7) |
 | kube-proxy IPVS mode | Not recommended: every Service change alters routes (limitation 1) |
 
 ## Limitations
 
 1. **Route changes on the node interrupt the fast path.** Any IPv4 route or rule change on the node (a pod starting
    or stopping, an ENI attaching) invalidates every offloaded flow on that node. Each connection then takes a few
-   slow-path packets until it's offloaded again. Best for low-churn node pools.
+   slow-path packets until it's offloaded again (no errors or drops in testing). With 100k connections and one pod
+   event every 5 s, the CPU saving fell from 21% to 18%. Best for low-churn node pools.
 2. **Netfilter only sees a connection's first packets.** After offload, a connection's packets skip FORWARD and
    POSTROUTING. So rules that act inside an established connection don't apply to opted-in pods:
    - string matching;
@@ -127,7 +130,13 @@ table inet aws-cni-flowoffload {
    the pod; the CNI doesn't change it.
 5. **Downgrade.** A version without this change leaves the table in place. Delete it
    (`nft delete table inet aws-cni-flowoffload`) or replace the node.
-6. **Not in the initial implementation:**
+6. **ipamd restarts** caused one short latency spike (2–17 ms) on offloaded connections in testing, with no errors.
+7. **AL2 (kernel 5.10) isn't supported.** When an offloaded connection idles for more than 30 s it leaves the fast
+   path, and 5.10 cuts its conntrack timeout to 120 s (6.12 restores the normal established timeout). After about
+   150 s idle the entry is gone and the next packet is NATed afresh, so idle connections through a ClusterIP or
+   NodePort are reset and SNAT egress connections hang. Direct pod-IP connections and clients with TCP keepalive
+   under 30 s aren't affected.
+8. **Not in the initial implementation:**
    - an admin gate;
    - metrics and events (decisions are logged in `ipamd.log`);
    - pods pending when ipamd restarts: they stay on the normal datapath.
@@ -150,6 +159,13 @@ Stock settings, m8g.16xlarge, 150k requests/s over 256 connections, mean of 3 ru
 | **Opted-in pod** | **3.37 µs** | **−2.1%** |
 
 With autocorking off in the pod, the opted-in pod measured 3.02 µs per packet (12% below host networking).
+
+At 100k concurrent connections (150k req/s, 3 alternating reps):
+
+| Pod churn on the node | Plain pod | Opted-in pod | Saving |
+|---|---|---|---|
+| None | 4.24 cores | 3.35 cores | 21% |
+| One pod event every 5 s | 4.27 cores | 3.51 cores | 18% |
 
 ## Alternatives considered
 
