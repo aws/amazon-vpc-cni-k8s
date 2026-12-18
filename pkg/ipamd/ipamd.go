@@ -220,6 +220,16 @@ var prometheusRegistered = false
 
 // IPAMContext contains node level control information
 type IPAMContext struct {
+	// flowOffload is nil when per-pod flow offload is unavailable.
+	flowOffload flowOffloader
+	// flowOffloadENIs holds the MACs of the ENIs ipamd has set up, so flow
+	// offload needs no IMDS calls of its own to find the ENI devices.
+	flowOffloadENIs eniMACs
+	// flowOffloadAPI is the client flow offload reads pods with, nil while
+	// ipamd has no API server connectivity. Flow offload reads it from its own
+	// goroutine, and SetAPIServerConnectivity rewrites k8sClient and
+	// withApiServer without synchronization, so it gets its own atomic handle.
+	flowOffloadAPI            atomic.Pointer[flowOffloadClient]
 	awsClient                 awsutils.APIs
 	dataStoreAccess           *datastore.DataStoreAccess
 	k8sClient                 client.Client
@@ -529,10 +539,14 @@ func New(ctx context.Context, k8sClient client.Client, withApiServer bool) (*IPA
 	c.awsClient.InitCachedPrefixDelegation(c.enablePrefixDelegation)
 	c.myNodeName = os.Getenv(envNodeName)
 	c.withApiServer = withApiServer
+	c.setFlowOffloadAPI()
 
 	if err := c.nodeInit(ctx); err != nil {
 		return nil, err
 	}
+	// After nodeInit: the datastore is restored and ENIs are set up, and the
+	// RPC server is not yet accepting ADD/DEL.
+	c.startFlowOffload(ctx)
 	return c, nil
 }
 
@@ -1509,6 +1523,10 @@ func (c *IPAMContext) setupENI(ctx context.Context, eni string, eniMetadata awsu
 		log.Infof("Found IPv6 ENI %s having %d secondary IPs and %d Prefixes and isTrunk: %t", eni, len(eniMetadata.IPv6Addresses), len(eniMetadata.IPv6Prefixes), isTrunkENI)
 	}
 
+	c.flowOffloadENIs.add(eniMetadata.MAC)
+	if c.flowOffload != nil {
+		c.flowOffload.SyncDevices() // register the new ENI with the flowtable
+	}
 	return nil
 }
 
@@ -1765,6 +1783,8 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 		ipamdErrInc("reconcileFailedGetENIs")
 		return
 	}
+
+	c.flowOffloadENIs.retain(allENIs) // forget detached ENIs
 
 	allManagedAndAttachedENIs := c.filterUnmanagedENIs(allENIs)
 	attachedENIsByNetworkCard := c.getENIsByNetworkCard(allManagedAndAttachedENIs)
@@ -3013,6 +3033,7 @@ func (c *IPAMContext) SetAPIServerConnectivity(connected bool) {
 
 	log.Infof("Updating API server connectivity status from %v to %v", c.withApiServer, connected)
 	c.withApiServer = connected
+	defer c.setFlowOffloadAPI() // after k8sClient is replaced below
 
 	if connected {
 		// API server is now available - update maxPods from node object

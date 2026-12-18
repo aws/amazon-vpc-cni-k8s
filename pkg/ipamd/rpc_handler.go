@@ -319,6 +319,14 @@ func (s *server) AddNetwork(ctx context.Context, in *rpc.AddNetworkRequest) (*rp
 	}
 
 	resp.Success = errors == nil
+	if resp.Success && resp.PodVlanId == 0 {
+		// Flow offload is decided asynchronously and never fails pod setup.
+		var v4 []string
+		for _, a := range resp.IPAllocationMetadata {
+			v4 = append(v4, a.GetIPv4Addr())
+		}
+		s.ipamContext.notifyFlowOffloadAdded(in.K8S_POD_NAMESPACE, in.K8S_POD_NAME, in.ContainerID, in.K8S_POD_UID, v4)
+	}
 	log.Infof("Send AddNetworkReply: Success: %t IPAddr: %v, resp: %s, err: %v", resp.Success, resp.IPAllocationMetadata, &resp, err)
 	return &resp, nil
 }
@@ -361,6 +369,11 @@ func (s *server) DelNetwork(ctx context.Context, in *rpc.DelNetworkRequest) (*rp
 		}
 
 		eni, ip, deviceNumber, ipsAllocated, routeTableId, err := ds.UnassignPodIPAddress(ipamKey)
+		if err == nil && s.ipamContext.enableIPv4 {
+			// Queue the flow offload DEL as soon as the IP is released, before
+			// the EC2 and API server calls below.
+			s.ipamContext.notifyFlowOffloadDeleted(in.ContainerID, []string{ip})
+		}
 
 		// ipsAllocated will always be same in all datastores for a Pod, so this will not change ever between datastores
 		if ipsAllocated > 0 {
