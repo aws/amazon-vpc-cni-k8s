@@ -15,6 +15,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"runtime"
 	"strconv"
 
@@ -23,6 +24,8 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	cniversion "github.com/containernetworking/cni/pkg/version"
 	"github.com/containernetworking/plugins/pkg/utils"
+
+	"github.com/aws/amazon-vpc-cni-k8s/cmd/egress-cni-plugin/snat"
 )
 
 var version string
@@ -50,6 +53,7 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	}
 
 	ec.Log.Debugf("Received an Add request: nsPath: %s conf=%+v", ec.NsPath, *ec.NetConf)
+	ec.ContainerID = args.ContainerID
 	// uncomment following lines to debug inputs
 	//stdin := args.StdinData
 	//args.StdinData = nil
@@ -83,7 +87,13 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	// Invoke ipam del if err to avoid ip leak
 	defer func() {
 		if err != nil {
-			ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData)
+			releaseIPAM := true
+			if ec.TmpResult != nil && len(ec.TmpResult.IPs) > 0 {
+				releaseIPAM = ec.cleanupFailedAdd(ec.TmpResult.IPs[0].Address.IP)
+			}
+			if releaseIPAM {
+				_ = ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData)
+			}
 		}
 	}()
 	err = ec.hostLocalIpamAdd(args.StdinData)
@@ -108,6 +118,39 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	return err
 }
 
+// cleanupFailedAdd removes any host state created by a failed ADD. It returns
+// true only when IPAM can safely release the address.
+func (ec *egressContext) cleanupFailedAdd(ip net.IP) bool {
+	if ec.IPTablesIface == nil || ec.SnatChain == "" {
+		return true
+	}
+	cleanupSucceeded := true
+	if jumpErr := removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); jumpErr != nil {
+		ec.Log.Errorf("failed to clean up stale SNAT jumps for %s: %v", ip, jumpErr)
+		cleanupSucceeded = false
+	}
+	if snatErr := snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); snatErr != nil {
+		ec.Log.Errorf("failed to clean up SNAT state for %s: %v", ip, snatErr)
+		cleanupSucceeded = false
+	}
+	if !cleanupSucceeded {
+		// Keep the guard and add a fail-closed DROP so the address cannot be
+		// used for source spoofing while the cleanup is incomplete.
+		if guardErr := ec.ensureTemporarySourceGuardDrop(ip); guardErr != nil {
+			ec.Log.Errorf("failed to add temporary source guard for %s: %v", ip, guardErr)
+		}
+		return false
+	}
+	if guardErr := ec.deleteHostSourceGuard(ip); guardErr != nil {
+		ec.Log.Errorf("failed to clean up source guard for %s: %v", ip, guardErr)
+		if tempErr := ec.ensureTemporarySourceGuardDrop(ip); tempErr != nil {
+			ec.Log.Errorf("failed to add temporary source guard for %s: %v", ip, tempErr)
+		}
+		return false
+	}
+	return true
+}
+
 func cmdDel(args *skel.CmdArgs) error {
 	ec := NewEgressDelContext(args.Netns)
 	return del(args, &ec)
@@ -119,16 +162,12 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return fmt.Errorf("failed to parse config: %v", err)
 	}
 	ec.Log.Debugf("Received a Del request: nsPath: %s conf=%+v", ec.NsPath, *ec.NetConf)
+	ec.ContainerID = args.ContainerID
 
 	// We only need this plugin to kick in if egress is enabled
 	if ec.NetConf.Enabled != "true" {
 		ec.Log.Debugf("egress-cni plugin is disabled")
 		return nil
-	}
-
-	if err = ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); err != nil {
-		ec.Log.Debugf("running IPAM plugin failed: %v", err)
-		return fmt.Errorf("running IPAM plugin failed: %v", err)
 	}
 
 	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
@@ -145,5 +184,13 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		ec.NetConf.IfName = egressIPv4InterfaceName
 	}
 
-	return ec.cmdDelEgress(ipv4)
+	cmdErr := ec.cmdDelEgress(ipv4)
+	if cmdErr != nil {
+		return cmdErr
+	}
+	if ipamErr := ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); ipamErr != nil {
+		ec.Log.Debugf("running IPAM plugin failed: %v", ipamErr)
+		return fmt.Errorf("running IPAM plugin failed: %v", ipamErr)
+	}
+	return nil
 }

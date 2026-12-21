@@ -71,6 +71,8 @@ type egressContext struct {
 	SnatChain string
 	// SnatComment is the comment for iptables rules
 	SnatComment string
+	// ContainerID is the CNI container ID used to scope host state ownership.
+	ContainerID string
 }
 
 // NewEgressAddContext create a context for container egress traffic
@@ -229,6 +231,10 @@ func (ec *egressContext) setupHostVethV4(vethName string) error {
 		return fmt.Errorf("failed to lookup %q: %v", vethName, err)
 	}
 
+	if err = ec.Procsys.Set(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", vethName), "1"); err != nil {
+		return fmt.Errorf("failed to set rp_filter on %s: %v", vethName, err)
+	}
+
 	for _, ipc := range ec.TmpResult.IPs {
 		maskLen := 128
 		if ipc.Address.IP.To4() != nil {
@@ -274,6 +280,9 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 			return err
 		}
 	}
+	if err = ec.gcStaleSNAT(true); err != nil {
+		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
+	}
 	if err = cniutils.EnableIpForwarding(ec.Procsys, ec.TmpResult.IPs); err != nil {
 		return fmt.Errorf("could not enable IP forwarding: %v", err)
 	}
@@ -287,6 +296,10 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 
 	if err = ec.setupHostVethV4(hostInterface.Name); err != nil {
 		return err
+	}
+
+	if err = ec.setupHostSourceGuard(hostInterface.Name, ec.TmpResult.IPs[0].Address.IP); err != nil {
+		return fmt.Errorf("failed to set up source guard: %v", err)
 	}
 
 	ec.Log.Debugf("Node IP: %s", ec.NetConf.NodeIP)
@@ -326,8 +339,13 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 			return err
 		}
 	}
+
+	if err = ec.gcStaleSNAT(ipv4); err != nil {
+		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
+	}
+
 	if ec.NsPath != "" {
-		_ = ec.Ns.WithNetNSPath(ec.NsPath, func(hostNS ns.NetNS) error {
+		nsErr := ec.Ns.WithNetNSPath(ec.NsPath, func(hostNS ns.NetNS) error {
 			// DelLinkByNameAddr function deletes a link and returns IPs assigned to it, but it
 			// excludes IPs that are not global unicast addresses (or) private IPs. Will not work for
 			// our scenario as we use 169.254.0.0/16 range for v4 IPs.
@@ -350,22 +368,52 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 
 			return _err
 		})
+		if nsErr != nil {
+			if _, statErr := os.Stat(ec.NsPath); !os.IsNotExist(statErr) {
+				return nsErr
+			}
+		}
 	}
+
+	ips := make(map[string]net.IP)
 	for _, ipAddr := range contIPAddrs {
 		// for IPv4 egress, IP address is a link-local IPv4 address
 		// for IPv6 egress, IP address is a unique-local IPv6 address
 		// NOTE: IsGlobalUnicast returns true for unique-local IPv6 address
 		if (ipv4 && ipAddr.IP.To4() != nil && ipAddr.IP.IsLinkLocalUnicast()) ||
 			(!ipv4 && ipAddr.IP.To4() == nil && ipAddr.IP.IsGlobalUnicast()) {
-			err = snat.Del(ec.IPTablesIface, ipAddr.IP, ec.SnatChain, ec.SnatComment)
-			if err != nil {
-				ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
-			} else {
-				ec.Log.Infof("successfully removed iptables chain %s", ec.SnatChain)
+			ips[ipAddr.IP.String()] = ipAddr.IP
+		}
+	}
+
+	var cleanupErr error
+	if len(ips) == 0 {
+		stateIPs, stateErr := ec.findEgressIPsForOwner(ipv4)
+		if stateErr != nil {
+			cleanupErr = fmt.Errorf("failed to find egress state for %s: %v", ec.ContainerID, stateErr)
+		} else {
+			for _, ip := range stateIPs {
+				ips[ip.String()] = ip
 			}
 		}
 	}
-	return nil
+
+	for _, ip := range ips {
+		if err = removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); err != nil {
+			ec.Log.Errorf("failed to remove stale SNAT jumps for %s: %v", ec.SnatChain, err)
+			cleanupErr = err
+		}
+		if err = snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); err != nil {
+			ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
+			cleanupErr = err
+			continue
+		}
+		if err = ec.deleteHostSourceGuard(ip); err != nil {
+			ec.Log.Errorf("failed to remove source guard for %s: %v", ip, err)
+			cleanupErr = err
+		}
+	}
+	return cleanupErr
 }
 
 // cmdAddEgressV6 exec necessary settings to support IPv6 egress traffic in EKS IPv4 cluster
@@ -384,6 +432,9 @@ func (ec *egressContext) cmdAddEgressV6() (err error) {
 			ec.Log.Error("command ip6tables not found")
 			return err
 		}
+	}
+	if err = ec.gcStaleSNAT(false); err != nil {
+		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
 	}
 	// first disable IPv6 on container's primary interface (eth0)
 	err = ec.disableContainerInterfaceIPv6(ec.ArgsIfName)
@@ -416,6 +467,10 @@ func (ec *egressContext) cmdAddEgressV6() (err error) {
 		return err
 	}
 	ec.Log.Debugf("host IPv6 route set up successfully")
+
+	if err = ec.setupHostSourceGuard(hostInterface.Name, containerIPv6); err != nil {
+		return fmt.Errorf("failed to set up source guard: %v", err)
+	}
 
 	// set up SNAT in host for container IPv6 egress traffic
 	// following line adds an ip6tables entries to NAT for IPv6 traffic between container v6if0 and node primary ENI (eth0)
