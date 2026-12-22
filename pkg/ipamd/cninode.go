@@ -61,9 +61,11 @@ func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, in
 	if customNetworking {
 		name, err := eniconfig.GetNodeSpecificENIConfigName(node)
 		if err != nil {
-			return err
-		}
-		if name != "" && name != eniconfig.EniConfigDefault {
+			// An ENIConfig resolution error must not drop the SGP feature below; keep the current value.
+			features = append(features, lo.Filter(cni.Spec.Features, func(f rc.Feature, _ int) bool {
+				return f.Name == rc.CustomNetworking
+			})...)
+		} else if name != "" && name != eniconfig.EniConfigDefault {
 			features = append(features, rc.Feature{Name: rc.CustomNetworking, Value: name})
 		}
 	}
