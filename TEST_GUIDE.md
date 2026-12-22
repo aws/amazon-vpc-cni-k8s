@@ -12,8 +12,8 @@ tested revision. The controller range includes PR #722 and all follow-up fixes.
 
 | Component | Upstream base | Full diff |
 | --- | --- | --- |
-| VPC Resource Controller | `aws/main` | [`98710fbf...213257b5`](https://github.com/Issacwww/amazon-vpc-resource-controller-k8s/compare/98710fbf543cbcc642a9ce2830636858fc8f49c0...213257b5da109cb7311d905579b67ee154a6568b) |
-| VPC CNI | `aws/master` | [`7fa551cd...ea85b94e`](https://github.com/Issacwww/amazon-vpc-cni-k8s/compare/7fa551cdf66e3f8dd680ddc61d979c69ba9b7141...ea85b94e9d5088dc7bcaaa5ddad9febabac95dc0) |
+| VPC Resource Controller | `aws/main` | [`98710fbf...ae8f25e6`](https://github.com/Issacwww/amazon-vpc-resource-controller-k8s/compare/98710fbf543cbcc642a9ce2830636858fc8f49c0...ae8f25e6331467a29f563dea5d4bb77f594f1e14) |
+| VPC CNI | `aws/master` | [`7fa551cd...820ef0e7`](https://github.com/Issacwww/amazon-vpc-cni-k8s/compare/7fa551cdf66e3f8dd680ddc61d979c69ba9b7141...820ef0e7e2398f60e5e732af79d6610559f4dbfb) |
 
 ## Test setup
 
