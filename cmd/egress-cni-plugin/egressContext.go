@@ -280,8 +280,8 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 			return err
 		}
 	}
-	if err = ec.gcStaleSNAT(true); err != nil {
-		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
+	if gcErr := ec.gcStaleSNAT(true); gcErr != nil {
+		ec.Log.Warnf("failed to clean stale SNAT state: %v", gcErr)
 	}
 	if err = cniutils.EnableIpForwarding(ec.Procsys, ec.TmpResult.IPs); err != nil {
 		return fmt.Errorf("could not enable IP forwarding: %v", err)
@@ -340,8 +340,8 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 		}
 	}
 
-	if err = ec.gcStaleSNAT(ipv4); err != nil {
-		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
+	if gcErr := ec.gcStaleSNAT(ipv4); gcErr != nil {
+		ec.Log.Warnf("failed to clean stale SNAT state: %v", gcErr)
 	}
 
 	if ec.NsPath != "" {
@@ -433,8 +433,8 @@ func (ec *egressContext) cmdAddEgressV6() (err error) {
 			return err
 		}
 	}
-	if err = ec.gcStaleSNAT(false); err != nil {
-		return fmt.Errorf("failed to clean stale SNAT state: %v", err)
+	if gcErr := ec.gcStaleSNAT(false); gcErr != nil {
+		ec.Log.Warnf("failed to clean stale SNAT state: %v", gcErr)
 	}
 	// first disable IPv6 on container's primary interface (eth0)
 	err = ec.disableContainerInterfaceIPv6(ec.ArgsIfName)

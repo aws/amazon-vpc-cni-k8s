@@ -14,6 +14,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -410,15 +411,19 @@ func (ec *egressContext) findEgressIPsForOwner(ipv4 bool) ([]net.IP, error) {
 	return ips, nil
 }
 
-func (ec *egressContext) allocatedIPs() (map[string]struct{}, error) {
-	if ec.NetConf.IPAM.Type != "host-local" {
-		return nil, nil
-	}
+func (ec *egressContext) ipamNetworkDir() string {
 	dataDir := ec.NetConf.IPAMDataDir
 	if dataDir == "" {
 		dataDir = "/var/lib/cni/networks"
 	}
-	entries, err := os.ReadDir(filepath.Join(dataDir, ec.NetConf.Name))
+	return filepath.Join(dataDir, ec.NetConf.Name)
+}
+
+func (ec *egressContext) allocatedIPs() (map[string]struct{}, error) {
+	if ec.NetConf.IPAM.Type != "host-local" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(ec.ipamNetworkDir())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -441,17 +446,29 @@ func (ec *egressContext) allocatedIPs() (map[string]struct{}, error) {
 // has allocated. It preserves state for any address still allocated, including
 // pre-fix pods until they are recreated.
 func (ec *egressContext) gcStaleSNAT(ipv4 bool) error {
-	allocated, err := ec.allocatedIPs()
-	if err != nil || allocated == nil {
+	if ec.NetConf.IPAM.Type != "host-local" {
+		return nil
+	}
+	if _, err := os.Stat(ec.ipamNetworkDir()); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
+	// List rules before reading allocations: an IP is allocated before its rule
+	// is added, so any rule seen here has its allocation visible below.
 	rules, err := ec.IPTablesIface.List("nat", "POSTROUTING")
 	if err != nil {
+		return err
+	}
+	allocated, err := ec.allocatedIPs()
+	if err != nil || allocated == nil {
 		return err
 	}
 	commentPrefix := fmt.Sprintf("name: %q id: ", ec.NetConf.Name)
 	activeChains := make(map[string]bool)
 	staleChains := make(map[string]bool)
+	var gcErr error
 	for _, rule := range rules {
 		fields := splitIPTablesFields(rule)
 		source, target, comment, negated := parseRule(fields)
@@ -471,7 +488,8 @@ func (ec *egressContext) gcStaleSNAT(ipv4 bool) error {
 		}
 		if err := ec.IPTablesIface.Delete("nat", "POSTROUTING", fields[2:]...); err != nil &&
 			!cniutils.IsIptableTargetNotExist(err) {
-			return err
+			gcErr = errors.Join(gcErr, err)
+			continue
 		}
 		staleChains[target] = true
 	}
@@ -480,16 +498,18 @@ func (ec *egressContext) gcStaleSNAT(ipv4 bool) error {
 			continue
 		}
 		if err := removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", chain); err != nil {
-			return err
+			gcErr = errors.Join(gcErr, err)
+			continue
 		}
 		if err := ec.IPTablesIface.ClearChain("nat", chain); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-			return err
+			gcErr = errors.Join(gcErr, err)
+			continue
 		}
 		if err := ec.IPTablesIface.DeleteChain("nat", chain); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-			return err
+			gcErr = errors.Join(gcErr, err)
 		}
 	}
-	return nil
+	return gcErr
 }
 
 func (ec *egressContext) ensureTemporarySourceGuardDrop(src net.IP) error {

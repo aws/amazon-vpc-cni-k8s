@@ -68,6 +68,68 @@ func TestSetupHostSourceGuard(t *testing.T) {
 	assert.NoError(t, ec.setupHostSourceGuard("veth0", src))
 }
 
+func TestSetupHostSourceGuardFlushesConntrack(t *testing.T) {
+	originalDelete := conntrackDeleteFilters
+	defer func() { conntrackDeleteFilters = originalDelete }()
+
+	tests := []struct {
+		name     string
+		flushErr error
+	}{
+		{name: "flush succeeds"},
+		{name: "flush fails keeps temporary drop", flushErr: errors.New("netlink busy")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+			ec := egressContext{
+				IPTablesIface: ipt,
+				SnatChain:     "CNI-E4-test",
+				NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}},
+				ContainerID:   "container-a",
+			}
+			src := net.ParseIP("169.254.172.10")
+			chain := ec.sourceGuardChain(src)
+			tempRule := sourceGuardTempRule(src, chain)
+			outputRule := sourceGuardOutputRule(src, chain)
+
+			flushed := 0
+			conntrackDeleteFilters = func(_ netlink.ConntrackTableType, family netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
+				flushed++
+				assert.Equal(t, netlink.InetFamily(netlink.FAMILY_V4), family)
+				assert.Len(t, filters, 4)
+				return 0, test.flushErr
+			}
+
+			ipt.EXPECT().Exists("raw", "PREROUTING", toInterfaces(tempRule)...).Return(false, nil)
+			ipt.EXPECT().Insert("raw", "PREROUTING", 1, toInterfaces(tempRule)...).Return(nil)
+			ipt.EXPECT().Exists("raw", "OUTPUT", toInterfaces(outputRule)...).Return(false, nil)
+			ipt.EXPECT().Insert("raw", "OUTPUT", 1, toInterfaces(outputRule)...).Return(nil)
+			ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+			ipt.EXPECT().List("raw", "OUTPUT").Return(nil, nil)
+			ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil).Times(2)
+			if test.flushErr == nil {
+				ipt.EXPECT().NewChain("raw", chain).Return(nil)
+				ipt.EXPECT().ClearChain("raw", chain).Return(nil)
+				ipt.EXPECT().AppendUnique("raw", chain, "-i", "veth0", "-j", "RETURN").Return(nil)
+				ipt.EXPECT().AppendUnique("raw", chain, "-j", "DROP").Return(nil)
+				ipt.EXPECT().Exists("raw", "PREROUTING", "-s", src.String(), "-j", chain).Return(false, nil)
+				ipt.EXPECT().Insert("raw", "PREROUTING", 1, "-s", src.String(), "-j", chain).Return(nil)
+				ipt.EXPECT().Delete("raw", "PREROUTING", toInterfaces(tempRule)...).Return(nil)
+			}
+
+			err := ec.setupHostSourceGuard("veth0", src)
+			assert.Equal(t, 1, flushed)
+			if test.flushErr != nil {
+				assert.ErrorContains(t, err, "failed to clear conntrack state")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestSetupHostSourceGuardRemovesStaleChains(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
@@ -304,6 +366,127 @@ func TestGCStaleSNATPreservesChainWithAllocatedIP(t *testing.T) {
 	).Return(nil)
 
 	assert.NoError(t, ec.gcStaleSNAT(true))
+}
+
+func gcTestContext(t *testing.T, ipt *mock_iptables.MockIPTablesIface) (egressContext, string) {
+	dataDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(dataDir, "aws-cni"), 0o755))
+	return egressContext{
+		IPTablesIface: ipt,
+		NetConf: &NetConf{
+			NetConf: types.NetConf{
+				Name: "aws-cni",
+				IPAM: types.IPAM{Type: "host-local"},
+			},
+			IPAMDataDir: dataDir,
+		},
+	}, filepath.Join(dataDir, "aws-cni")
+}
+
+func TestGCStaleSNATKeepsIPAllocatedDuringList(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec, networkDir := gcTestContext(t, ipt)
+	newRule := `-A POSTROUTING -s 169.254.172.20/32 -j CNI-E4-new -m comment --comment "name: \"aws-cni\" id: \"new\""`
+
+	// A concurrent ADD allocates the IP and adds its rule while GC is running.
+	ipt.EXPECT().List("nat", "POSTROUTING").DoAndReturn(func(string, string) ([]string, error) {
+		assert.NoError(t, os.WriteFile(filepath.Join(networkDir, "169.254.172.20"), []byte("new\neth0"), 0o600))
+		return []string{newRule}, nil
+	})
+
+	assert.NoError(t, ec.gcStaleSNAT(true))
+}
+
+func TestGCStaleSNATSkipsMissingIPAMDir(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec, _ := gcTestContext(t, ipt)
+	ec.NetConf.IPAMDataDir = filepath.Join(t.TempDir(), "missing")
+
+	assert.NoError(t, ec.gcStaleSNAT(true))
+}
+
+func TestGCStaleSNATIPv6OnlyTouchesIPv6Rules(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec, networkDir := gcTestContext(t, ipt)
+	assert.NoError(t, os.WriteFile(filepath.Join(networkDir, "fd00::ac:10"), []byte("live\neth0"), 0o600))
+	v4Rule := `-A POSTROUTING -s 169.254.172.30/32 -j CNI-E4-v4 -m comment --comment "name: \"aws-cni\" id: \"v4\""`
+	liveRule := `-A POSTROUTING -s fd00::ac:10/128 -j CNI-E6-live -m comment --comment "name: \"aws-cni\" id: \"live\""`
+	staleRule := `-A POSTROUTING -s fd00::ac:11/128 -j CNI-E6-stale -m comment --comment "name: \"aws-cni\" id: \"stale\""`
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{v4Rule, liveRule, staleRule}, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", "fd00::ac:11/128", "-j", "CNI-E6-stale",
+		"-m", "comment", "--comment", `name: "aws-cni" id: "stale"`,
+	).Return(nil)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().ClearChain("nat", "CNI-E6-stale").Return(nil)
+	ipt.EXPECT().DeleteChain("nat", "CNI-E6-stale").Return(nil)
+
+	assert.NoError(t, ec.gcStaleSNAT(false))
+}
+
+func TestGCStaleSNATContinuesAfterDeleteError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec, _ := gcTestContext(t, ipt)
+	firstRule := `-A POSTROUTING -s 169.254.172.40/32 -j CNI-E4-first -m comment --comment "name: \"aws-cni\" id: \"first\""`
+	secondRule := `-A POSTROUTING -s 169.254.172.41/32 -j CNI-E4-second -m comment --comment "name: \"aws-cni\" id: \"second\""`
+	deleteErr := errors.New("iptables busy")
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{firstRule, secondRule}, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", "169.254.172.40/32", "-j", "CNI-E4-first",
+		"-m", "comment", "--comment", `name: "aws-cni" id: "first"`,
+	).Return(deleteErr)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", "169.254.172.41/32", "-j", "CNI-E4-second",
+		"-m", "comment", "--comment", `name: "aws-cni" id: "second"`,
+	).Return(nil)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().ClearChain("nat", "CNI-E4-second").Return(nil)
+	ipt.EXPECT().DeleteChain("nat", "CNI-E4-second").Return(nil)
+
+	assert.ErrorIs(t, ec.gcStaleSNAT(true), deleteErr)
+}
+
+func TestFindEgressIPsForOwner(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec := egressContext{
+		IPTablesIface: ipt,
+		NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}},
+		ContainerID:   "owner",
+		SnatComment:   `name: "aws-cni" id: "owner"`,
+	}
+	other := egressContext{NetConf: ec.NetConf, ContainerID: "other"}
+	snatIP := net.ParseIP("169.254.172.50")
+	tempIP := net.ParseIP("169.254.172.51")
+	outputIP := net.ParseIP("169.254.172.52")
+	otherIP := net.ParseIP("169.254.172.53")
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{
+		`-A POSTROUTING -s 169.254.172.50/32 -j CNI-E4-owner -m comment --comment "name: \"aws-cni\" id: \"owner\""`,
+		`-A POSTROUTING -s 169.254.172.53/32 -j CNI-E4-other -m comment --comment "name: \"aws-cni\" id: \"other\""`,
+	}, nil)
+	ipt.EXPECT().List("raw", "PREROUTING").Return([]string{
+		"-A PREROUTING -s 169.254.172.51/32 -m comment --comment " + sourceGuardTempPrefix + ec.sourceGuardChain(tempIP) + " -j DROP",
+		"-A PREROUTING -s 169.254.172.53/32 -j " + other.sourceGuardChain(otherIP),
+	}, nil)
+	ipt.EXPECT().List("raw", "OUTPUT").Return([]string{
+		"-A OUTPUT -s 169.254.172.52/32 -m comment --comment " + sourceGuardOutputPrefix + ec.sourceGuardChain(outputIP) + " -j DROP",
+		"-A OUTPUT -s 169.254.172.53/32 -m comment --comment " + sourceGuardOutputPrefix + other.sourceGuardChain(otherIP) + " -j DROP",
+	}, nil)
+
+	ips, err := ec.findEgressIPsForOwner(true)
+	assert.NoError(t, err)
+	var got []string
+	for _, ip := range ips {
+		got = append(got, ip.String())
+	}
+	assert.Equal(t, []string{snatIP.String(), tempIP.String(), outputIP.String()}, got)
 }
 
 func TestRuleSourceMatches(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -324,6 +325,64 @@ func TestCleanupFailedAddReturnsFalseWhenSNATCleanupFails(t *testing.T) {
 	ipt.EXPECT().Insert("raw", "PREROUTING", 1, toInterfaces(tempRule)...).Return(nil)
 
 	assert.False(t, ec.cleanupFailedAdd(src))
+}
+
+func TestCleanupFailedAddKeepsDropWhenGuardDeleteFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	src := net.ParseIP("fd00::ac:10")
+	snatChain := "CNI-E6-test"
+	snatComment := `name: "aws-cni" id: "container-a"`
+	ec := egressContext{
+		IPTablesIface: ipt,
+		SnatChain:     snatChain,
+		SnatComment:   snatComment,
+		NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}},
+		ContainerID:   "container-a",
+		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+	guardChain := ec.sourceGuardChain(src)
+	tempRule := sourceGuardTempRule(src, guardChain)
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", src.String(), "-j", snatChain, "-m", "comment", "--comment", snatComment,
+	).Return(nil)
+	ipt.EXPECT().ClearChain("nat", snatChain).Return(nil)
+	ipt.EXPECT().DeleteChain("nat", snatChain).Return(nil)
+	ipt.EXPECT().Delete("raw", "PREROUTING", "-s", src.String(), "-j", guardChain).Return(errors.New("ip6tables busy"))
+	ipt.EXPECT().Exists("raw", "PREROUTING", toInterfaces(tempRule)...).Return(false, nil)
+	ipt.EXPECT().Insert("raw", "PREROUTING", 1, toInterfaces(tempRule)...).Return(nil)
+
+	assert.False(t, ec.cleanupFailedAdd(src))
+}
+
+func TestCmdDelContinuesWhenStaleSNATCleanupFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	dataDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(dataDir, "aws-cni"), 0o755))
+	ec := egressContext{
+		IPTablesIface: ipt,
+		SnatChain:     snatChainV4,
+		SnatComment:   `name: "aws-cni" id: "containerId-123"`,
+		ContainerID:   containerIDV4,
+		NetConf: &NetConf{
+			NetConf:     types.NetConf{Name: "aws-cni", IPAM: types.IPAM{Type: "host-local"}},
+			IfName:      egressIPv4InterfaceName,
+			IPAMDataDir: dataDir,
+		},
+		Log: logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+
+	gomock.InOrder(
+		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, errors.New("xtables lock timeout")),
+		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil),
+	)
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+	ipt.EXPECT().List("raw", "OUTPUT").Return(nil, nil)
+
+	assert.NoError(t, ec.cmdDelEgress(true))
 }
 
 func TestCleanupFailedAddReleasesWhenIPTablesUnavailable(t *testing.T) {
