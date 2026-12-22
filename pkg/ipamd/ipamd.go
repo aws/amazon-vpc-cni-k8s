@@ -241,6 +241,8 @@ type IPAMContext struct {
 	primaryIP            map[string]string // primaryIP is a map from ENI ID to primary IP of that ENI
 	lastNodeIPPoolAction time.Time
 	lastDecreaseIPPool   time.Time
+	// lastCNINodeReconcileErrLog rate-limits the CNINode reconcile error log during API server outages.
+	lastCNINodeReconcileErrLog time.Time
 	// reconcileCooldownCache keeps timestamps of the last time an IP address was unassigned from an ENI,
 	// so that we don't reconcile and add it back too quickly if IMDS lags behind reality.
 	reconcileCooldownCache    ReconcileCooldownCache
@@ -1624,7 +1626,11 @@ func (c *IPAMContext) tryReconcileCNINodeFeatures(ctx context.Context) {
 	err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking, canRequestTrunk)
 	if err != nil && !k8serror.IsNotFound(err) && !k8serror.IsConflict(err) {
 		podENIErrInc("tryEnableSecurityGroupsForPods")
-		log.Errorf("Failed to reconcile CNINode features: %v", err)
+		// Rate-limited: an API server outage would otherwise log this on every pool-manager tick.
+		if time.Since(c.lastCNINodeReconcileErrLog) >= time.Minute {
+			c.lastCNINodeReconcileErrLog = time.Now()
+			log.Errorf("Failed to reconcile CNINode features: %v", err)
+		}
 	}
 }
 
