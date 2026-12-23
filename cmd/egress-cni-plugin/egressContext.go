@@ -71,8 +71,6 @@ type egressContext struct {
 	SnatChain string
 	// SnatComment is the comment for iptables rules
 	SnatComment string
-	// ContainerID is the CNI container ID used to scope host state ownership.
-	ContainerID string
 }
 
 // NewEgressAddContext create a context for container egress traffic
@@ -231,10 +229,6 @@ func (ec *egressContext) setupHostVethV4(vethName string) error {
 		return fmt.Errorf("failed to lookup %q: %v", vethName, err)
 	}
 
-	if err = ec.Procsys.Set(fmt.Sprintf("net/ipv4/conf/%s/rp_filter", vethName), "1"); err != nil {
-		return fmt.Errorf("failed to set rp_filter on %s: %v", vethName, err)
-	}
-
 	for _, ipc := range ec.TmpResult.IPs {
 		maskLen := 128
 		if ipc.Address.IP.To4() != nil {
@@ -298,7 +292,7 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 		return err
 	}
 
-	if err = ec.setupHostSourceGuard(hostInterface.Name, ec.TmpResult.IPs[0].Address.IP); err != nil {
+	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address); err != nil {
 		return fmt.Errorf("failed to set up source guard: %v", err)
 	}
 
@@ -390,7 +384,7 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 	if len(ips) == 0 {
 		stateIPs, stateErr := ec.findEgressIPsForOwner(ipv4)
 		if stateErr != nil {
-			cleanupErr = fmt.Errorf("failed to find egress state for %s: %v", ec.ContainerID, stateErr)
+			cleanupErr = fmt.Errorf("failed to find egress state for %s: %v", ec.SnatChain, stateErr)
 		} else {
 			for _, ip := range stateIPs {
 				ips[ip.String()] = ip
@@ -405,11 +399,6 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 		}
 		if err = snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); err != nil {
 			ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
-			cleanupErr = err
-			continue
-		}
-		if err = ec.deleteHostSourceGuard(ip); err != nil {
-			ec.Log.Errorf("failed to remove source guard for %s: %v", ip, err)
 			cleanupErr = err
 		}
 	}
@@ -468,7 +457,7 @@ func (ec *egressContext) cmdAddEgressV6() (err error) {
 	}
 	ec.Log.Debugf("host IPv6 route set up successfully")
 
-	if err = ec.setupHostSourceGuard(hostInterface.Name, containerIPv6); err != nil {
+	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address); err != nil {
 		return fmt.Errorf("failed to set up source guard: %v", err)
 	}
 

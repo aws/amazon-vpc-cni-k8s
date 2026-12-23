@@ -53,7 +53,6 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	}
 
 	ec.Log.Debugf("Received an Add request: nsPath: %s conf=%+v", ec.NsPath, *ec.NetConf)
-	ec.ContainerID = args.ContainerID
 	// uncomment following lines to debug inputs
 	//stdin := args.StdinData
 	//args.StdinData = nil
@@ -133,22 +132,7 @@ func (ec *egressContext) cleanupFailedAdd(ip net.IP) bool {
 		ec.Log.Errorf("failed to clean up SNAT state for %s: %v", ip, snatErr)
 		cleanupSucceeded = false
 	}
-	if !cleanupSucceeded {
-		// Keep the guard and add a fail-closed DROP so the address cannot be
-		// used for source spoofing while the cleanup is incomplete.
-		if guardErr := ec.ensureTemporarySourceGuardDrop(ip); guardErr != nil {
-			ec.Log.Errorf("failed to add temporary source guard for %s: %v", ip, guardErr)
-		}
-		return false
-	}
-	if guardErr := ec.deleteHostSourceGuard(ip); guardErr != nil {
-		ec.Log.Errorf("failed to clean up source guard for %s: %v", ip, guardErr)
-		if tempErr := ec.ensureTemporarySourceGuardDrop(ip); tempErr != nil {
-			ec.Log.Errorf("failed to add temporary source guard for %s: %v", ip, tempErr)
-		}
-		return false
-	}
-	return true
+	return cleanupSucceeded
 }
 
 func cmdDel(args *skel.CmdArgs) error {
@@ -162,7 +146,6 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return fmt.Errorf("failed to parse config: %v", err)
 	}
 	ec.Log.Debugf("Received a Del request: nsPath: %s conf=%+v", ec.NsPath, *ec.NetConf)
-	ec.ContainerID = args.ContainerID
 
 	// We only need this plugin to kick in if egress is enabled
 	if ec.NetConf.Enabled != "true" {

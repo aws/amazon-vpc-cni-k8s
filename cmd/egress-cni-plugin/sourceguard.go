@@ -21,68 +21,62 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	cnipluginsutils "github.com/containernetworking/plugins/pkg/utils"
-	"github.com/vishvananda/netlink"
+	"syscall"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 )
 
 const (
-	sourceGuardTable        = "raw"
-	sourceGuardTempPrefix   = "aws-cni-source-guard-temp-"
-	sourceGuardOutputPrefix = "aws-cni-source-guard-output-"
+	sourceGuardTable   = "raw"
+	sourceGuardChain   = "PREROUTING"
+	sourceGuardComment = "AWS CNI egress source validation"
 )
 
-var conntrackDeleteFilters = netlink.ConntrackDeleteFilters
+var sourceGuardLockPath = "/run/aws-cni-egress-source-guard.lock"
 
-func sourceGuardTempRule(src net.IP, chain string) []string {
+// sourceGuardRule drops packets sourced from the egress subnet that did not
+// arrive on the interface their source routes through (each pod's host veth).
+func sourceGuardRule(subnet *net.IPNet) []string {
 	return []string{
-		"-s", src.String(),
-		"-m", "comment", "--comment", sourceGuardTempPrefix + chain,
+		"-s", subnet.String(),
+		"-m", "rpfilter", "--invert",
+		"-m", "comment", "--comment", sourceGuardComment,
 		"-j", "DROP",
 	}
 }
 
-func sourceGuardOutputRule(src net.IP, chain string) []string {
-	return []string{
-		"-s", src.String(),
-		"-m", "comment", "--comment", sourceGuardOutputPrefix + chain,
-		"-j", "DROP",
-	}
-}
+// ensureSourceGuard installs the node-wide source guard for the egress subnet
+// if it is not already present.
+func (ec *egressContext) ensureSourceGuard(addr net.IPNet) error {
+	subnet := &net.IPNet{IP: addr.IP.Mask(addr.Mask), Mask: addr.Mask}
+	rule := sourceGuardRule(subnet)
 
-func sourceGuardChainFor(network string, src net.IP, owner string) string {
-	prefix := "G4-"
-	if src.To4() == nil {
-		prefix = "G6-"
+	// Serialize the check and insert so concurrent ADDs do not add duplicate rules.
+	lock, err := os.OpenFile(sourceGuardLockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to open source guard lock: %v", err)
 	}
-	return cnipluginsutils.MustFormatChainNameWithPrefix(network, src.String()+"|"+owner, prefix)
-}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("failed to lock source guard: %v", err)
+	}
 
-func (ec *egressContext) sourceGuardChain(src net.IP) string {
-	return sourceGuardChainFor(ec.NetConf.Name, src, ec.ContainerID)
+	exists, err := ec.IPTablesIface.Exists(sourceGuardTable, sourceGuardChain, rule...)
+	if err != nil {
+		return fmt.Errorf("failed to check source guard for %s: %v", subnet, err)
+	}
+	if exists {
+		return nil
+	}
+	if err := ec.IPTablesIface.Insert(sourceGuardTable, sourceGuardChain, 1, rule...); err != nil {
+		return fmt.Errorf("failed to add source guard for %s: %v", subnet, err)
+	}
+	return nil
 }
 
 func isEgressChain(chain string) bool {
-	return strings.HasPrefix(chain, "CNI-E4-") || strings.HasPrefix(chain, "CNI-E6-") ||
-		strings.HasPrefix(chain, "CNI-G4-") || strings.HasPrefix(chain, "CNI-G6-")
-}
-
-func ruleSourceMatches(ruleSource string, src net.IP) bool {
-	if ruleSource == src.String() {
-		return true
-	}
-	ip, network, err := net.ParseCIDR(ruleSource)
-	if err != nil || !ip.Equal(src) {
-		return false
-	}
-	ones, bits := network.Mask.Size()
-	if src.To4() != nil {
-		return bits == 32 && ones == 32
-	}
-	return bits == 128 && ones == 128
+	return strings.HasPrefix(chain, "CNI-E4-") || strings.HasPrefix(chain, "CNI-E6-")
 }
 
 func splitIPTablesFields(rule string) []string {
@@ -153,65 +147,6 @@ func parseRule(fields []string) (source, target, comment string, negated bool) {
 	return source, target, comment, negated
 }
 
-func removeStaleChainJumps(ipt iptableswrapper.IPTablesIface, table, chainName string, src net.IP, keepChain string) error {
-	rules, err := ipt.List(table, chainName)
-	if err != nil {
-		return err
-	}
-	for _, rule := range rules {
-		fields := splitIPTablesFields(rule)
-		if len(fields) < 4 || fields[0] != "-A" || fields[1] != chainName {
-			continue
-		}
-		source, target, comment, negated := parseRule(fields)
-		if negated || !ruleSourceMatches(source, src) {
-			continue
-		}
-		if comment == sourceGuardTempPrefix+keepChain || comment == sourceGuardOutputPrefix+keepChain {
-			continue
-		}
-		if strings.HasPrefix(comment, sourceGuardTempPrefix) || strings.HasPrefix(comment, sourceGuardOutputPrefix) {
-			if err := ipt.Delete(table, chainName, fields[2:]...); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-				return err
-			}
-			continue
-		}
-		if !isEgressChain(target) || target == keepChain {
-			continue
-		}
-		// Only remove the jump for this source IP. A chain may also be
-		// referenced by another live IP, so leave chain reclamation to
-		// gcStaleSNAT, which checks IPAM allocations.
-		if err := ipt.Delete(table, chainName, fields[2:]...); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-func flushConntrackForIP(src net.IP) error {
-	var family netlink.InetFamily = netlink.FAMILY_V4
-	if src.To4() == nil {
-		family = netlink.FAMILY_V6
-	}
-	filterTypes := []netlink.ConntrackFilterType{
-		netlink.ConntrackOrigSrcIP,
-		netlink.ConntrackOrigDstIP,
-		netlink.ConntrackReplySrcIP,
-		netlink.ConntrackReplyDstIP,
-	}
-	filters := make([]netlink.CustomConntrackFilter, 0, len(filterTypes))
-	for _, filterType := range filterTypes {
-		filter := &netlink.ConntrackFilter{}
-		if err := filter.AddIP(filterType, src); err != nil {
-			return err
-		}
-		filters = append(filters, filter)
-	}
-	_, err := conntrackDeleteFilters(netlink.ConntrackTable, family, filters...)
-	return err
-}
-
 func removeJumpsToChain(ipt iptableswrapper.IPTablesIface, table, chainName, targetChain string) error {
 	rules, err := ipt.List(table, chainName)
 	if err != nil {
@@ -233,100 +168,6 @@ func removeJumpsToChain(ipt iptableswrapper.IPTablesIface, table, chainName, tar
 	return nil
 }
 
-func removeJumpsToChainForSource(ipt iptableswrapper.IPTablesIface, table, chainName string, src net.IP, targetChain string) error {
-	rules, err := ipt.List(table, chainName)
-	if err != nil {
-		return err
-	}
-	for _, rule := range rules {
-		fields := splitIPTablesFields(rule)
-		if len(fields) < 4 || fields[0] != "-A" || fields[1] != chainName {
-			continue
-		}
-		source, target, _, negated := parseRule(fields)
-		if negated || target != targetChain || !ruleSourceMatches(source, src) {
-			continue
-		}
-		if err := ipt.Delete(table, chainName, fields[2:]...); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-			return err
-		}
-	}
-	return nil
-}
-
-func (ec *egressContext) setupHostSourceGuard(vethName string, src net.IP) error {
-	chain := ec.sourceGuardChain(src)
-	tempRule := sourceGuardTempRule(src, chain)
-	outputRule := sourceGuardOutputRule(src, chain)
-
-	exists, err := ec.IPTablesIface.Exists(sourceGuardTable, "PREROUTING", tempRule...)
-	if err != nil {
-		return fmt.Errorf("failed to check temporary source guard for %s: %v", src, err)
-	}
-	if !exists {
-		if err := ec.IPTablesIface.Insert(sourceGuardTable, "PREROUTING", 1, tempRule...); err != nil {
-			return fmt.Errorf("failed to add temporary source guard for %s: %v", src, err)
-		}
-	}
-	exists, err = ec.IPTablesIface.Exists(sourceGuardTable, "OUTPUT", outputRule...)
-	if err != nil {
-		return fmt.Errorf("failed to check output source guard for %s: %v", src, err)
-	}
-	if !exists {
-		if err := ec.IPTablesIface.Insert(sourceGuardTable, "OUTPUT", 1, outputRule...); err != nil {
-			return fmt.Errorf("failed to add output source guard for %s: %v", src, err)
-		}
-	}
-
-	if err := removeStaleChainJumps(ec.IPTablesIface, sourceGuardTable, "PREROUTING", src, chain); err != nil {
-		return fmt.Errorf("failed to remove stale source guard for %s: %v", src, err)
-	}
-	if err := removeStaleChainJumps(ec.IPTablesIface, sourceGuardTable, "OUTPUT", src, chain); err != nil {
-		return fmt.Errorf("failed to remove stale output guard for %s: %v", src, err)
-	}
-	if err := removeStaleChainJumps(ec.IPTablesIface, "nat", "POSTROUTING", src, ec.SnatChain); err != nil {
-		return fmt.Errorf("failed to remove stale SNAT rules for %s: %v", src, err)
-	}
-	if err := removeJumpsToChainForSource(ec.IPTablesIface, "nat", "POSTROUTING", src, ec.SnatChain); err != nil {
-		return fmt.Errorf("failed to remove stale SNAT jumps for %s: %v", src, err)
-	}
-	if err := flushConntrackForIP(src); err != nil {
-		return fmt.Errorf("failed to clear conntrack state for %s: %v", src, err)
-	}
-
-	if err := iptableswrapper.CreateChainIfNotExist(ec.IPTablesIface, sourceGuardTable, chain); err != nil {
-		return fmt.Errorf("failed to create source guard chain %s: %v", chain, err)
-	}
-	if err := ec.IPTablesIface.ClearChain(sourceGuardTable, chain); err != nil {
-		return fmt.Errorf("failed to reset source guard chain %s: %v", chain, err)
-	}
-	if err := ec.IPTablesIface.AppendUnique(sourceGuardTable, chain,
-		"-i", vethName, "-j", "RETURN"); err != nil {
-		return fmt.Errorf("failed to add source guard return rule for %s: %v", vethName, err)
-	}
-	if err := ec.IPTablesIface.AppendUnique(sourceGuardTable, chain,
-		"-j", "DROP"); err != nil {
-		return fmt.Errorf("failed to add source guard drop rule for %s: %v", vethName, err)
-	}
-
-	jumpRule := []string{"-s", src.String(), "-j", chain}
-	exists, err = ec.IPTablesIface.Exists(sourceGuardTable, "PREROUTING", jumpRule...)
-	if err != nil {
-		return fmt.Errorf("failed to check source guard jump rule for %s: %v", src, err)
-	}
-	if !exists {
-		if err := ec.IPTablesIface.Insert(sourceGuardTable, "PREROUTING", 1, jumpRule...); err != nil {
-			return fmt.Errorf("failed to add source guard jump rule for %s: %v", src, err)
-		}
-	}
-
-	if err := ec.IPTablesIface.Delete(sourceGuardTable, "PREROUTING", tempRule...); err != nil &&
-		!cniutils.IsIptableTargetNotExist(err) {
-		return fmt.Errorf("failed to remove temporary source guard for %s: %v", src, err)
-	}
-	return nil
-}
-
 func parseRuleSourceIP(source string) net.IP {
 	if ip := net.ParseIP(source); ip != nil {
 		return ip
@@ -338,8 +179,8 @@ func parseRuleSourceIP(source string) net.IP {
 	return ip
 }
 
-// findEgressIPsForOwner returns addresses that still have SNAT or source-guard
-// state owned by this container. It lets DEL clean up after the netns is gone.
+// findEgressIPsForOwner returns addresses that still have SNAT state owned by
+// this container. It lets DEL clean up after the netns is gone.
 func (ec *egressContext) findEgressIPsForOwner(ipv4 bool) ([]net.IP, error) {
 	found := make(map[string]net.IP)
 	matchesFamily := func(ip net.IP) bool {
@@ -364,43 +205,6 @@ func (ec *egressContext) findEgressIPsForOwner(ipv4 bool) ([]net.IP, error) {
 			continue
 		}
 		add(parseRuleSourceIP(source))
-	}
-
-	preRoutingRules, err := ec.IPTablesIface.List(sourceGuardTable, "PREROUTING")
-	if err != nil {
-		return nil, err
-	}
-	for _, rule := range preRoutingRules {
-		source, target, comment, negated := parseRule(splitIPTablesFields(rule))
-		if negated {
-			continue
-		}
-		ip := parseRuleSourceIP(source)
-		if ip == nil || !matchesFamily(ip) {
-			continue
-		}
-		chain := ec.sourceGuardChain(ip)
-		if target == chain || comment == sourceGuardTempPrefix+chain {
-			add(ip)
-		}
-	}
-
-	outputRules, err := ec.IPTablesIface.List(sourceGuardTable, "OUTPUT")
-	if err != nil {
-		return nil, err
-	}
-	for _, rule := range outputRules {
-		source, _, comment, negated := parseRule(splitIPTablesFields(rule))
-		if negated {
-			continue
-		}
-		ip := parseRuleSourceIP(source)
-		if ip == nil || !matchesFamily(ip) {
-			continue
-		}
-		if comment == sourceGuardOutputPrefix+ec.sourceGuardChain(ip) {
-			add(ip)
-		}
 	}
 
 	ips := make([]net.IP, 0, len(found))
@@ -510,40 +314,4 @@ func (ec *egressContext) gcStaleSNAT(ipv4 bool) error {
 		}
 	}
 	return gcErr
-}
-
-func (ec *egressContext) ensureTemporarySourceGuardDrop(src net.IP) error {
-	chain := ec.sourceGuardChain(src)
-	rule := sourceGuardTempRule(src, chain)
-	exists, err := ec.IPTablesIface.Exists(sourceGuardTable, "PREROUTING", rule...)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return ec.IPTablesIface.Insert(sourceGuardTable, "PREROUTING", 1, rule...)
-	}
-	return nil
-}
-
-func (ec *egressContext) deleteHostSourceGuard(src net.IP) error {
-	chain := ec.sourceGuardChain(src)
-	if err := ec.IPTablesIface.Delete(sourceGuardTable, "PREROUTING",
-		"-s", src.String(), "-j", chain); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-		return err
-	}
-	if err := ec.IPTablesIface.Delete(sourceGuardTable, "PREROUTING",
-		sourceGuardTempRule(src, chain)...); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-		return err
-	}
-	if err := ec.IPTablesIface.Delete(sourceGuardTable, "OUTPUT",
-		sourceGuardOutputRule(src, chain)...); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-		return err
-	}
-	if err := ec.IPTablesIface.ClearChain(sourceGuardTable, chain); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-		return err
-	}
-	if err := ec.IPTablesIface.DeleteChain(sourceGuardTable, chain); err != nil && !cniutils.IsIptableTargetNotExist(err) {
-		return err
-	}
-	return nil
 }

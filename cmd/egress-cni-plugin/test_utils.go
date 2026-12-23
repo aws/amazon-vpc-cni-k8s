@@ -35,9 +35,13 @@ const (
 	HostIfName = "vethxxxx"
 )
 
+var (
+	sourceGuardV4 = []interface{}{"-s", "169.254.172.0/22", "-m", "rpfilter", "--invert", "-m", "comment", "--comment", "AWS CNI egress source validation", "-j", "DROP"}
+	sourceGuardV6 = []interface{}{"-s", "fd00::ac:0/118", "-m", "rpfilter", "--invert", "-m", "comment", "--comment", "AWS CNI egress source validation", "-j", "DROP"}
+)
+
 // SetupAddExpectV4 has all the mock EXPECT required when a container is added
 func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actualRouteAdd, actualRouteDel *[]string) error {
-	guardChain := sourceGuardChainFor("aws-cni", net.ParseIP("169.254.172.10"), ec.ContainerID)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err
@@ -109,21 +113,8 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 	ec.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ConfigureIface(egressIPv4InterfaceName, gomock.Any()).Return(nil)
 	ec.Procsys.(*mock_procsys.MockProcSys).EXPECT().Get("net/ipv4/ip_forward").Return("0", nil)
 	ec.Procsys.(*mock_procsys.MockProcSys).EXPECT().Set("net/ipv4/ip_forward", "1").Return(nil)
-	ec.Procsys.(*mock_procsys.MockProcSys).EXPECT().Set("net/ipv4/conf/"+HostIfName+"/rp_filter", "1").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(false, nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "OUTPUT", "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(false, nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "OUTPUT", 1, "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "OUTPUT").Return(nil, nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil).Times(2)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().NewChain("raw", guardChain).Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("raw", guardChain).Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().AppendUnique("raw", guardChain, "-i", HostIfName, "-j", "RETURN").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().AppendUnique("raw", guardChain, "-j", "DROP").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", "-s", "169.254.172.10", "-j", guardChain).Return(false, nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, "-s", "169.254.172.10", "-j", guardChain).Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).Return(nil)
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().HasRandomFully().Return(true)
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ListChains("nat").Return([]string{"POSTROUTING"}, nil)
 
@@ -140,7 +131,6 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 
 // SetupDelExpectV4 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
-	guardChain := sourceGuardChainFor("aws-cni", net.ParseIP("169.254.172.10"), ec.ContainerID)
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
@@ -193,18 +183,11 @@ func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 			*actualIptablesDel = append(*actualIptablesDel, "del chain "+actualResult)
 		}).Return(nil).AnyTimes()
 
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.10", "-j", guardChain).Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "OUTPUT", "-s", "169.254.172.10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("raw", guardChain).Return(nil)
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().DeleteChain("raw", guardChain).Return(nil)
-
 	return nil
 }
 
 // SetupAddExpectV6 has all the mock EXPECT required when a container is added
 func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actualRouteAdd, actualRouteReplace *[]string) error {
-	guardChain := sourceGuardChainFor("aws-cni", net.ParseIP("fd00::10"), c.ContainerID)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err
@@ -216,8 +199,8 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 			IPs: []*current.IPConfig{
 				{
 					Address: net.IPNet{
-						IP:   net.ParseIP("fd00::10"),
-						Mask: net.CIDRMask(8, 128),
+						IP:   net.ParseIP("fd00::ac:10"),
+						Mask: net.CIDRMask(118, 128),
 					},
 				},
 			},
@@ -289,20 +272,8 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 
 	c.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ConfigureIface(egressIPv6InterfaceName, gomock.Any()).Return(nil)
 	c.Procsys.(*mock_procsys.MockProcSys).EXPECT().Set("net/ipv6/conf/eth0/disable_ipv6", "1").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(false, nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "OUTPUT", "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(false, nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "OUTPUT", 1, "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "OUTPUT").Return(nil, nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil).Times(2)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().NewChain("raw", guardChain).Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("raw", guardChain).Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().AppendUnique("raw", guardChain, "-i", HostIfName, "-j", "RETURN").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().AppendUnique("raw", guardChain, "-j", "DROP").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", "-s", "fd00::10", "-j", guardChain).Return(false, nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, "-s", "fd00::10", "-j", guardChain).Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", sourceGuardV6...).Return(false, nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV6...).Return(nil)
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().HasRandomFully().Return(true)
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ListChains("nat").Return([]string{"POSTROUTING", c.SnatChain}, nil)
 
@@ -319,7 +290,6 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 
 // SetupDelExpectV6 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string) error {
-	guardChain := sourceGuardChainFor("aws-cni", net.ParseIP("fd00::10"), c.ContainerID)
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
@@ -371,12 +341,6 @@ func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string
 			actualResult := arg1.(string) + " " + arg2.(string)
 			*actualIptablesDel = append(*actualIptablesDel, "del chain "+actualResult)
 		}).Return(nil).AnyTimes()
-
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "fd00::10", "-j", guardChain).Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "PREROUTING", "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardTempPrefix+guardChain, "-j", "DROP").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("raw", "OUTPUT", "-s", "fd00::10", "-m", "comment", "--comment", sourceGuardOutputPrefix+guardChain, "-j", "DROP").Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("raw", guardChain).Return(nil)
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().DeleteChain("raw", guardChain).Return(nil)
 
 	return nil
 }
