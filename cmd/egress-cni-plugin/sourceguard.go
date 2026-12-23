@@ -21,58 +21,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 )
 
-const (
-	sourceGuardTable   = "raw"
-	sourceGuardChain   = "PREROUTING"
-	sourceGuardComment = "AWS CNI egress source validation"
-)
-
-var sourceGuardLockPath = "/run/aws-cni-egress-source-guard.lock"
-
-// sourceGuardRule drops packets sourced from the egress subnet that did not
-// arrive on the interface their source routes through (each pod's host veth).
-func sourceGuardRule(subnet *net.IPNet) []string {
-	return []string{
-		"-s", subnet.String(),
-		"-m", "rpfilter", "--invert",
-		"-m", "comment", "--comment", sourceGuardComment,
-		"-j", "DROP",
-	}
-}
+var sourceGuardLockPath = cniutils.EgressSourceGuardLockPath
 
 // ensureSourceGuard installs the node-wide source guard for the egress subnet
-// if it is not already present.
+// if it is not already present. aws-node also installs it at startup.
 func (ec *egressContext) ensureSourceGuard(addr net.IPNet) error {
 	subnet := &net.IPNet{IP: addr.IP.Mask(addr.Mask), Mask: addr.Mask}
-	rule := sourceGuardRule(subnet)
-
-	// Serialize the check and insert so concurrent ADDs do not add duplicate rules.
-	lock, err := os.OpenFile(sourceGuardLockPath, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to open source guard lock: %v", err)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("failed to lock source guard: %v", err)
-	}
-
-	exists, err := ec.IPTablesIface.Exists(sourceGuardTable, sourceGuardChain, rule...)
-	if err != nil {
-		return fmt.Errorf("failed to check source guard for %s: %v", subnet, err)
-	}
-	if exists {
-		return nil
-	}
-	if err := ec.IPTablesIface.Insert(sourceGuardTable, sourceGuardChain, 1, rule...); err != nil {
-		return fmt.Errorf("failed to add source guard for %s: %v", subnet, err)
-	}
-	return nil
+	return cniutils.EnsureEgressSourceGuard(ec.IPTablesIface, subnet.String(), sourceGuardLockPath)
 }
 
 func isEgressChain(chain string) bool {

@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	mock_iptables "github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper/mocks"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 )
 
 func init() {
@@ -133,6 +134,17 @@ func TestEnsureSourceGuardErrors(t *testing.T) {
 		ipt.EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
 		ipt.EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).Return(iptErr)
 		assert.ErrorContains(t, ec.ensureSourceGuard(addr), iptErr.Error())
+	})
+	t.Run("rpfilter match missing", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+		ec := egressContext{IPTablesIface: ipt}
+		ipt.EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
+		ipt.EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).
+			Return(errors.New("iptables v1.8.4 (legacy): Couldn't load match `rpfilter':No such file or directory"))
+		err := ec.ensureSourceGuard(addr)
+		assert.ErrorIs(t, err, cniutils.ErrRpfilterMatchMissing)
+		assert.ErrorContains(t, err, "CONFIG_IP_NF_MATCH_RPFILTER")
 	})
 }
 

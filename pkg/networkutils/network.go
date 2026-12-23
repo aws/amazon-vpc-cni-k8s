@@ -35,6 +35,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/retry"
 
 	"github.com/pkg/errors"
@@ -137,6 +138,9 @@ const (
 	// envEnIpv6Egress is the environment variable to enable IPv6 egress support on EKS v4 cluster
 	envEnIpv6Egress = "ENABLE_V6_EGRESS"
 
+	// envEnIpv4Egress is the environment variable to enable IPv4 egress support on EKS v6 cluster
+	envEnIpv4Egress = "ENABLE_V4_EGRESS"
+
 	// number of retries to add a route
 	maxRetryRouteAdd = 5
 
@@ -175,6 +179,7 @@ type NetworkAPIs interface {
 type linuxNetwork struct {
 	useExternalSNAT        bool
 	ipv6EgressEnabled      bool
+	ipv4EgressEnabled      bool
 	excludeSNATCIDRs       []string
 	externalServiceCIDRs   []string
 	typeOfSNAT             snatType
@@ -188,6 +193,8 @@ type linuxNetwork struct {
 	newIptables func(IPProtocol iptables.Protocol) (iptableswrapper.IPTablesIface, error)
 	mainENIMark uint32
 	connmark    Connmark
+
+	egressSourceGuardLockPath string
 }
 
 type snatType uint32
@@ -208,6 +215,7 @@ func New() (NetworkAPIs, error) {
 	return &linuxNetwork{
 		useExternalSNAT:        useExternalSNAT(),
 		ipv6EgressEnabled:      ipV6EgressEnabled(),
+		ipv4EgressEnabled:      getBoolEnvVar(envEnIpv4Egress, true),
 		excludeSNATCIDRs:       parseCIDRString(envExcludeSNATCIDRs),
 		externalServiceCIDRs:   parseCIDRString(envExternalServiceCIDRs),
 		typeOfSNAT:             typeOfSNAT(),
@@ -223,7 +231,8 @@ func New() (NetworkAPIs, error) {
 			ipt, err := iptables.NewWithProtocol(IPProtocol)
 			return ipt, err
 		},
-		connmark: connmark,
+		connmark:                  connmark,
+		egressSourceGuardLockPath: cniutils.EgressSourceGuardLockPath,
 	}, nil
 }
 
@@ -294,6 +303,21 @@ func (n *linuxNetwork) setupRuleToBlockNodeLocalAccess(protocol iptables.Protoco
 	return nil
 }
 
+// setupEgressSourceGuard installs the egress plugin's source guard so pods already
+// on the node are covered before the next pod ADD. A failure is only logged:
+// the plugin checks the rule again on every ADD and fails that ADD instead.
+func (n *linuxNetwork) setupEgressSourceGuard(protocol iptables.Protocol, subnet string) {
+	ipt, err := n.newIptables(protocol)
+	if err == nil {
+		err = cniutils.EnsureEgressSourceGuard(ipt, subnet, n.egressSourceGuardLockPath)
+	}
+	if err != nil {
+		log.Errorf("Failed to install egress source guard for %s at startup; each egress pod ADD retries it and fails if it still cannot be added: %v", subnet, err)
+		return
+	}
+	log.Infof("Egress source guard for %s is in place", subnet)
+}
+
 // SetupHostNetwork performs node level network configuration
 func (n *linuxNetwork) SetupHostNetwork(vpcCIDRs []string, primaryMAC string, primaryAddr *net.IP, enablePodENI bool, v6Enabled bool) error {
 	log.Info("Setting up host network... ")
@@ -312,10 +336,14 @@ func (n *linuxNetwork) SetupHostNetwork(vpcCIDRs []string, primaryMAC string, pr
 		if err := n.enableIPv6(); err != nil {
 			return errors.Wrapf(err, "failed to enable IPv6")
 		}
+		if n.ipv4EgressEnabled {
+			n.setupEgressSourceGuard(iptables.ProtocolIPv4, cniutils.EgressSubnetV4)
+		}
 	} else if n.ipv6EgressEnabled {
 		if err := n.setupRuleToBlockNodeLocalAccess(iptables.ProtocolIPv6); err != nil {
 			return errors.Wrapf(err, "failed to block node local v6 access")
 		}
+		n.setupEgressSourceGuard(iptables.ProtocolIPv6, cniutils.EgressSubnetV6)
 	}
 
 	// If node port support is enabled, add a rule that will force force marked traffic out of the main ENI.  We then
