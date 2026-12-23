@@ -66,7 +66,8 @@ type egressContext struct {
 	TmpResult *current.Result
 	Log       logger.Logger
 
-	Mtu int
+	Mtu         int
+	ContainerID string
 	// SnatChain is the chain name for iptables rules
 	SnatChain string
 	// SnatComment is the comment for iptables rules
@@ -292,7 +293,7 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 		return err
 	}
 
-	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address); err != nil {
+	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address, hostInterface.Name); err != nil {
 		return fmt.Errorf("failed to set up source guard: %v", err)
 	}
 
@@ -336,6 +337,9 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 
 	if gcErr := ec.gcStaleSNAT(ipv4); gcErr != nil {
 		ec.Log.Warnf("failed to clean stale SNAT state: %v", gcErr)
+	}
+	if fallbackErr := ec.removeSourceFallback(); fallbackErr != nil {
+		ec.Log.Warnf("failed to remove per-pod source rule for %s: %v", ec.ContainerID, fallbackErr)
 	}
 
 	if ec.NsPath != "" {
@@ -457,7 +461,7 @@ func (ec *egressContext) cmdAddEgressV6() (err error) {
 	}
 	ec.Log.Debugf("host IPv6 route set up successfully")
 
-	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address); err != nil {
+	if err = ec.ensureSourceGuard(ec.TmpResult.IPs[0].Address, hostInterface.Name); err != nil {
 		return fmt.Errorf("failed to set up source guard: %v", err)
 	}
 

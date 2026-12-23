@@ -101,6 +101,7 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return err
 	}
 
+	ec.ContainerID = args.ContainerID
 	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
 	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address, pod IPv6 egress for eks IPv4 cluster
 		if ec.NetConf.NodeIP == nil || !ec.NetConf.NodeIP.IsGlobalUnicast() {
@@ -124,6 +125,10 @@ func (ec *egressContext) cleanupFailedAdd(ip net.IP) bool {
 		return true
 	}
 	cleanupSucceeded := true
+	if fallbackErr := ec.removeSourceFallback(); fallbackErr != nil {
+		ec.Log.Errorf("failed to clean up per-pod source rule for %s: %v", ip, fallbackErr)
+		cleanupSucceeded = false
+	}
 	if jumpErr := removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); jumpErr != nil {
 		ec.Log.Errorf("failed to clean up stale SNAT jumps for %s: %v", ip, jumpErr)
 		cleanupSucceeded = false
@@ -153,6 +158,7 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return nil
 	}
 
+	ec.ContainerID = args.ContainerID
 	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
 	var ipv4 bool
 	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address

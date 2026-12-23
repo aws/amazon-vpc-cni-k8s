@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	mock_iptables "github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper/mocks"
-	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
 )
 
 func init() {
@@ -75,7 +75,7 @@ func TestEnsureSourceGuard(t *testing.T) {
 				ipt.EXPECT().Insert("raw", "PREROUTING", 1, test.rule...).Return(nil)
 			}
 
-			assert.NoError(t, ec.ensureSourceGuard(test.addr))
+			assert.NoError(t, ec.ensureSourceGuard(test.addr, HostIfName))
 		})
 	}
 }
@@ -109,7 +109,7 @@ func TestEnsureSourceGuardConcurrentAddsInsertOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			ec := egressContext{IPTablesIface: ipt}
-			assert.NoError(t, ec.ensureSourceGuard(addr))
+			assert.NoError(t, ec.ensureSourceGuard(addr, HostIfName))
 		}()
 	}
 	wg.Wait()
@@ -125,7 +125,7 @@ func TestEnsureSourceGuardErrors(t *testing.T) {
 		ipt := mock_iptables.NewMockIPTablesIface(ctrl)
 		ec := egressContext{IPTablesIface: ipt}
 		ipt.EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, iptErr)
-		assert.ErrorContains(t, ec.ensureSourceGuard(addr), iptErr.Error())
+		assert.ErrorContains(t, ec.ensureSourceGuard(addr, HostIfName), iptErr.Error())
 	})
 	t.Run("insert fails", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -133,19 +133,75 @@ func TestEnsureSourceGuardErrors(t *testing.T) {
 		ec := egressContext{IPTablesIface: ipt}
 		ipt.EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
 		ipt.EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).Return(iptErr)
-		assert.ErrorContains(t, ec.ensureSourceGuard(addr), iptErr.Error())
+		assert.ErrorContains(t, ec.ensureSourceGuard(addr, HostIfName), iptErr.Error())
 	})
-	t.Run("rpfilter match missing", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		ipt := mock_iptables.NewMockIPTablesIface(ctrl)
-		ec := egressContext{IPTablesIface: ipt}
-		ipt.EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
-		ipt.EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).
-			Return(errors.New("iptables v1.8.4 (legacy): Couldn't load match `rpfilter':No such file or directory"))
-		err := ec.ensureSourceGuard(addr)
-		assert.ErrorIs(t, err, cniutils.ErrRpfilterMatchMissing)
-		assert.ErrorContains(t, err, "CONFIG_IP_NF_MATCH_RPFILTER")
-	})
+}
+
+func TestEnsureSourceGuardFallsBackWhenRpfilterMissing(t *testing.T) {
+	missing := errors.New("iptables v1.8.4 (legacy): Couldn't load match `rpfilter':No such file or directory")
+	tests := []struct {
+		name  string
+		addr  net.IPNet
+		guard []interface{}
+		src   string
+	}{
+		{
+			name:  "ipv4",
+			addr:  net.IPNet{IP: net.ParseIP("169.254.172.10"), Mask: net.CIDRMask(22, 32)},
+			guard: sourceGuardV4,
+			src:   "169.254.172.10/32",
+		},
+		{
+			name:  "ipv6",
+			addr:  net.IPNet{IP: net.ParseIP("fd00::ac:10"), Mask: net.CIDRMask(118, 128)},
+			guard: sourceGuardV6,
+			src:   "fd00::ac:10/128",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+			ec := egressContext{
+				IPTablesIface: ipt,
+				ContainerID:   "container-a",
+				Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+			}
+			fallback := []interface{}{"-s", test.src, "!", "-i", HostIfName,
+				"-m", "comment", "--comment", "AWS CNI egress source fallback id=container-a veth=" + HostIfName, "-j", "DROP"}
+
+			ipt.EXPECT().Exists("raw", "PREROUTING", test.guard...).Return(false, nil)
+			ipt.EXPECT().Insert("raw", "PREROUTING", 1, test.guard...).Return(missing)
+			ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+			ipt.EXPECT().Exists("raw", "PREROUTING", fallback...).Return(false, nil)
+			ipt.EXPECT().Insert("raw", "PREROUTING", 1, fallback...).Return(nil)
+
+			assert.NoError(t, ec.ensureSourceGuard(test.addr, HostIfName))
+		})
+	}
+}
+
+func TestCmdDelRemovesSourceFallback(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ec := egressContext{
+		IPTablesIface: ipt,
+		ContainerID:   "container-a",
+		SnatChain:     snatChainV4,
+		SnatComment:   `name: "aws-cni" id: "container-a"`,
+		NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}, IfName: egressIPv4InterfaceName},
+		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+	own := `-A PREROUTING -s 169.254.172.10/32 ! -i vethxxxx -m comment --comment "AWS CNI egress source fallback id=container-a veth=vethxxxx" -j DROP`
+	other := `-A PREROUTING -s 169.254.172.11/32 ! -i vethyyyy -m comment --comment "AWS CNI egress source fallback id=container-b veth=vethyyyy" -j DROP`
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().List("raw", "PREROUTING").Return([]string{own, other}, nil)
+	ipt.EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.10/32", "!", "-i", "vethxxxx",
+		"-m", "comment", "--comment", "AWS CNI egress source fallback id=container-a veth=vethxxxx", "-j", "DROP").
+		Return(nil)
+
+	assert.NoError(t, ec.cmdDelEgress(true))
 }
 
 func TestRemoveJumpsToChainPreservesQuotedComments(t *testing.T) {

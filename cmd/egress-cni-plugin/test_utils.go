@@ -132,6 +132,7 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 // SetupDelExpectV4 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err
@@ -291,6 +292,7 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 // SetupDelExpectV6 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string) error {
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err

@@ -1257,6 +1257,14 @@ func TestSetupHostNetworkEgressSourceGuardFailureDoesNotFail(t *testing.T) {
 	ipt.EXPECT().Exists("raw", "PREROUTING", gomock.Any()).Return(false, nil)
 	ipt.EXPECT().Insert("raw", "PREROUTING", 1, gomock.Any()).
 		Return(errors.New("iptables v1.8.4 (legacy): Couldn't load match `rpfilter':No such file or directory"))
+	ipt.EXPECT().List("raw", "PREROUTING").Return([]string{
+		`-A PREROUTING -s 169.254.172.10/32 ! -i veth-live -m comment --comment "AWS CNI egress source fallback id=live veth=veth-live" -j DROP`,
+		`-A PREROUTING -s 169.254.172.11/32 ! -i veth-gone -m comment --comment "AWS CNI egress source fallback id=gone veth=veth-gone" -j DROP`,
+	}, nil)
+	mockNetLink.EXPECT().LinkByName("veth-live").Return(&netlink.Veth{}, nil)
+	mockNetLink.EXPECT().LinkByName("veth-gone").Return(nil, errors.New("Link not found"))
+	ipt.EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.11/32", "!", "-i", "veth-gone",
+		"-m", "comment", "--comment", "AWS CNI egress source fallback id=gone veth=veth-gone", "-j", "DROP").Return(nil)
 
 	ln := &linuxNetwork{
 		ipv4EgressEnabled:         true,

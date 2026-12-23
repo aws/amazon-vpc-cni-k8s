@@ -33,9 +33,11 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/utils"
 	"github.com/aws/amazon-vpc-cni-k8s/utils/prometheusmetrics"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/eventrecorder"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/retry"
 
 	"github.com/pkg/errors"
@@ -306,16 +308,34 @@ func (n *linuxNetwork) setupRuleToBlockNodeLocalAccess(protocol iptables.Protoco
 // setupEgressSourceGuard installs the egress plugin's source guard so pods already
 // on the node are covered before the next pod ADD. A failure is only logged:
 // the plugin checks the rule again on every ADD and fails that ADD instead.
+// It also removes per-pod fallback rules whose host veth is gone.
 func (n *linuxNetwork) setupEgressSourceGuard(protocol iptables.Protocol, subnet string) {
 	ipt, err := n.newIptables(protocol)
-	if err == nil {
-		err = cniutils.EnsureEgressSourceGuard(ipt, subnet, n.egressSourceGuardLockPath)
-	}
 	if err != nil {
-		log.Errorf("Failed to install egress source guard for %s at startup; each egress pod ADD retries it and fails if it still cannot be added: %v", subnet, err)
+		log.Errorf("Failed to install egress source guard for %s at startup: %v", subnet, err)
 		return
 	}
-	log.Infof("Egress source guard for %s is in place", subnet)
+	err = cniutils.EnsureEgressSourceGuard(ipt, subnet, n.egressSourceGuardLockPath)
+	switch {
+	case errors.Is(err, cniutils.ErrRpfilterMatchMissing):
+		msg := fmt.Sprintf("Node cannot use the rpfilter source guard for %s, so each egress pod gets its own source rule instead: %v", subnet, err)
+		log.Warn(msg)
+		if recorder := eventrecorder.Get(); recorder != nil {
+			recorder.SendPodEvent(corev1.EventTypeWarning, "EgressSourceGuardFallback", "SetupHostNetwork", msg)
+		}
+	case err != nil:
+		log.Errorf("Failed to install egress source guard for %s at startup; each egress pod ADD retries it and fails if it still cannot be added: %v", subnet, err)
+	default:
+		log.Infof("Egress source guard for %s is in place", subnet)
+	}
+	if err := cniutils.RemoveStaleEgressSourceFallback(ipt, n.egressSourceGuardLockPath, n.linkExists); err != nil {
+		log.Warnf("Failed to remove stale egress source fallback rules: %v", err)
+	}
+}
+
+func (n *linuxNetwork) linkExists(name string) bool {
+	_, err := n.netLink.LinkByName(name)
+	return err == nil || !cniutils.IsLinkNotFoundError(err)
 }
 
 // SetupHostNetwork performs node level network configuration

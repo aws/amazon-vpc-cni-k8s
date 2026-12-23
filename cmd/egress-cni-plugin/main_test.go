@@ -310,6 +310,7 @@ func TestCleanupFailedAddReturnsFalseWhenSNATCleanupFails(t *testing.T) {
 		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
 	}
 
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
 	ipt.EXPECT().Delete("nat", "POSTROUTING",
 		"-s", src.String(), "-j", snatChain, "-m", "comment", "--comment", snatComment,
@@ -332,6 +333,7 @@ func TestCleanupFailedAddReturnsTrueWhenSNATCleanupSucceeds(t *testing.T) {
 		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
 	}
 
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
 	ipt.EXPECT().Delete("nat", "POSTROUTING",
 		"-s", src.String(), "-j", snatChain, "-m", "comment", "--comment", snatComment,
@@ -363,6 +365,7 @@ func TestCmdDelContinuesWhenStaleSNATCleanupFails(t *testing.T) {
 		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, errors.New("xtables lock timeout")),
 		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil),
 	)
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 
 	assert.NoError(t, ec.cmdDelEgress(true))
 }
@@ -430,6 +433,7 @@ func TestCmdDelMissingNetnsReleasesIPAM(t *testing.T) {
 		IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl),
 	}
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	args := &skel.CmdArgs{
 		ContainerID: containerIDV4,
 		IfName:      "eth0",
@@ -461,6 +465,7 @@ func TestCmdDelMissingNetnsCleansStateFromSNATComment(t *testing.T) {
 		` -m comment --comment "name: \"aws-cni\" id: \"containerId-123\""`
 
 	ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{staleRule}, nil).Times(2)
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	ipt.EXPECT().Delete("nat", "POSTROUTING",
 		"-s", "169.254.172.10/32", "-j", snatChainV4,
 		"-m", "comment", "--comment", snatComment,

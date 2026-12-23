@@ -16,6 +16,7 @@ package cniutils
 import (
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -124,4 +125,69 @@ func TestEnsureEgressSourceGuardErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnsureEgressSourceGuardForced(t *testing.T) {
+	forced := filepath.Join(t.TempDir(), "force")
+	assert.NoError(t, os.WriteFile(forced, nil, 0o600))
+	old := forceFallbackPath
+	forceFallbackPath = forced
+	defer func() { forceFallbackPath = old }()
+
+	ipt := mock_iptables.NewMockIptables()
+	err := EnsureEgressSourceGuard(ipt, EgressSubnetV4, filepath.Join(t.TempDir(), "guard.lock"))
+	assert.ErrorIs(t, err, ErrRpfilterMatchMissing)
+	assert.Empty(t, ipt.DataplaneState["raw"]["PREROUTING"])
+}
+
+func TestEgressSourceFallbackLifecycle(t *testing.T) {
+	tests := []struct {
+		name    string
+		ip      net.IP
+		otherIP net.IP
+		src     string
+	}{
+		{name: "ipv4", ip: net.ParseIP("169.254.172.10"), otherIP: net.ParseIP("169.254.172.11"), src: "169.254.172.10/32"},
+		{name: "ipv6", ip: net.ParseIP("fd00::ac:10"), otherIP: net.ParseIP("fd00::ac:11"), src: "fd00::ac:10/128"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			lockPath := filepath.Join(t.TempDir(), "guard.lock")
+			ipt := mock_iptables.NewMockIptables()
+			chain := func() [][]string { return ipt.DataplaneState["raw"]["PREROUTING"] }
+
+			assert.NoError(t, EnsureEgressSourceFallback(ipt, test.ip, "veth-a", "pod-a", lockPath))
+			assert.NoError(t, EnsureEgressSourceFallback(ipt, test.ip, "veth-a", "pod-a", lockPath))
+			assert.Equal(t, [][]string{{
+				"-s", test.src, "!", "-i", "veth-a",
+				"-m", "comment", "--comment", "AWS CNI egress source fallback id=pod-a veth=veth-a",
+				"-j", "DROP",
+			}}, chain())
+
+			assert.NoError(t, EnsureEgressSourceFallback(ipt, test.otherIP, "veth-c", "pod-c", lockPath))
+			assert.NoError(t, EnsureEgressSourceFallback(ipt, test.ip, "veth-b", "pod-b", lockPath))
+			assert.ElementsMatch(t, [][]string{
+				EgressSourceFallbackRule(test.ip, "veth-b", "pod-b"),
+				EgressSourceFallbackRule(test.otherIP, "veth-c", "pod-c"),
+			}, chain())
+
+			assert.NoError(t, RemoveEgressSourceFallback(ipt, "pod-b", lockPath))
+			assert.NoError(t, RemoveEgressSourceFallback(ipt, "pod-b", lockPath))
+			assert.Equal(t, [][]string{EgressSourceFallbackRule(test.otherIP, "veth-c", "pod-c")}, chain())
+		})
+	}
+}
+
+func TestRemoveStaleEgressSourceFallback(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "guard.lock")
+	ipt := mock_iptables.NewMockIptables()
+	assert.NoError(t, ipt.Insert("raw", "PREROUTING", 1, EgressSourceGuardRule(EgressSubnetV4)...))
+	assert.NoError(t, EnsureEgressSourceFallback(ipt, net.ParseIP("169.254.172.10"), "veth-live", "pod-live", lockPath))
+	assert.NoError(t, EnsureEgressSourceFallback(ipt, net.ParseIP("169.254.172.11"), "veth-gone", "pod-gone", lockPath))
+
+	assert.NoError(t, RemoveStaleEgressSourceFallback(ipt, lockPath, func(name string) bool { return name == "veth-live" }))
+	assert.ElementsMatch(t, [][]string{
+		EgressSourceFallbackRule(net.ParseIP("169.254.172.10"), "veth-live", "pod-live"),
+		EgressSourceGuardRule(EgressSubnetV4),
+	}, ipt.DataplaneState["raw"]["PREROUTING"])
 }

@@ -29,58 +29,25 @@ import (
 var sourceGuardLockPath = cniutils.EgressSourceGuardLockPath
 
 // ensureSourceGuard installs the node-wide source guard for the egress subnet
-// if it is not already present. aws-node also installs it at startup.
-func (ec *egressContext) ensureSourceGuard(addr net.IPNet) error {
+// if it is not already present. aws-node also installs it at startup. If the
+// kernel lacks the rpfilter match, it installs a per-pod rule for veth instead.
+func (ec *egressContext) ensureSourceGuard(addr net.IPNet, veth string) error {
 	subnet := &net.IPNet{IP: addr.IP.Mask(addr.Mask), Mask: addr.Mask}
-	return cniutils.EnsureEgressSourceGuard(ec.IPTablesIface, subnet.String(), sourceGuardLockPath)
+	err := cniutils.EnsureEgressSourceGuard(ec.IPTablesIface, subnet.String(), sourceGuardLockPath)
+	if !errors.Is(err, cniutils.ErrRpfilterMatchMissing) {
+		return err
+	}
+	ec.Log.Warnf("Node cannot use the rpfilter source guard, so egress pods use per-pod source rules instead; adding one for %s on %s: %v",
+		addr.IP, veth, err)
+	return cniutils.EnsureEgressSourceFallback(ec.IPTablesIface, addr.IP, veth, ec.ContainerID, sourceGuardLockPath)
+}
+
+func (ec *egressContext) removeSourceFallback() error {
+	return cniutils.RemoveEgressSourceFallback(ec.IPTablesIface, ec.ContainerID, sourceGuardLockPath)
 }
 
 func isEgressChain(chain string) bool {
 	return strings.HasPrefix(chain, "CNI-E4-") || strings.HasPrefix(chain, "CNI-E6-")
-}
-
-func splitIPTablesFields(rule string) []string {
-	var fields []string
-	var field strings.Builder
-	var quote byte
-	escaped := false
-	flush := func() {
-		if field.Len() > 0 {
-			fields = append(fields, field.String())
-			field.Reset()
-		}
-	}
-	for i := 0; i < len(rule); i++ {
-		char := rule[i]
-		if escaped {
-			field.WriteByte(char)
-			escaped = false
-			continue
-		}
-		if char == '\\' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if char == quote {
-				quote = 0
-			} else {
-				field.WriteByte(char)
-			}
-			continue
-		}
-		if char == '"' || char == '\'' {
-			quote = char
-			continue
-		}
-		if char == ' ' || char == '\t' {
-			flush()
-			continue
-		}
-		field.WriteByte(char)
-	}
-	flush()
-	return fields
 }
 
 func parseRule(fields []string) (source, target, comment string, negated bool) {
@@ -113,7 +80,7 @@ func removeJumpsToChain(ipt iptableswrapper.IPTablesIface, table, chainName, tar
 		return err
 	}
 	for _, rule := range rules {
-		fields := splitIPTablesFields(rule)
+		fields := cniutils.SplitIPTablesRule(rule)
 		if len(fields) < 4 || fields[0] != "-A" || fields[1] != chainName {
 			continue
 		}
@@ -160,7 +127,7 @@ func (ec *egressContext) findEgressIPsForOwner(ipv4 bool) ([]net.IP, error) {
 		return nil, err
 	}
 	for _, rule := range natRules {
-		source, target, comment, negated := parseRule(splitIPTablesFields(rule))
+		source, target, comment, negated := parseRule(cniutils.SplitIPTablesRule(rule))
 		if negated || comment != ec.SnatComment || !isEgressChain(target) {
 			continue
 		}
@@ -234,7 +201,7 @@ func (ec *egressContext) gcStaleSNAT(ipv4 bool) error {
 	staleChains := make(map[string]bool)
 	var gcErr error
 	for _, rule := range rules {
-		fields := splitIPTablesFields(rule)
+		fields := cniutils.SplitIPTablesRule(rule)
 		source, target, comment, negated := parseRule(fields)
 		ip := parseRuleSourceIP(source)
 		if negated || ip == nil || !isEgressChain(target) || !strings.HasPrefix(comment, commentPrefix) {
