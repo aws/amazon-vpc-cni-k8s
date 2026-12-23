@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/amazon-vpc-cni-k8s/utils"
@@ -32,15 +33,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/golang/mock/gomock"
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	testclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -2399,83 +2399,124 @@ func TestIPAMContext_setupENISubnetExclusionThrottled(t *testing.T) {
 	assert.False(t, mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard).IsENIExcludedForPodIPs(newENIMetadata.ENIID))
 }
 
-func TestIPAMContext_enableSecurityGroupsForPods(t *testing.T) {
+func TestCNINodeRequiresTrunkCapacity(t *testing.T) {
 	m := setup(t)
-	defer m.ctrl.Finish()
-	ctx := context.Background()
-
-	mockContext := &IPAMContext{
-		k8sClient:  m.k8sClient,
-		enableIPv4: true,
-		enableIPv6: false,
-		dataStoreAccess: &datastore.DataStoreAccess{
-			DataStores: []*datastore.DataStore{datastore.NewDataStore(log, datastore.NewTestCheckpoint(datastore.CheckpointData{Version: datastore.CheckpointFormatVersion}), false, defaultNetworkCard)},
-		},
+	node, cni := featureObjects()
+	ctx := t.Context()
+	c := &IPAMContext{
 		awsClient:       m.awsutils,
-		networkClient:   m.network,
-		primaryIP:       make(map[string]string),
-		terminating:     int32(0),
+		k8sClient:       featureClient(t, node, cni).Build(),
+		myNodeName:      node.Name,
+		enableIPv4:      true,
 		maxENI:          1,
-		myNodeName:      myNodeName,
 		unmanagedENI:    []int{0},
-		numNetworkCards: 1,
+		dataStoreAccess: testDatastore(),
 	}
+	m.awsutils.EXPECT().GetInstanceID().Return("i-b").AnyTimes()
+	c.tryReconcileCNINodeFeatures(ctx)
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	require.NoError(t, ds.AddENI(primaryENIid, 0, true, false, false, 0, ""))
+	c.enablePodENI = true
+	c.tryReconcileCNINodeFeatures(ctx)
+	key := client.ObjectKeyFromObject(node)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.Empty(t, cni.Spec.Features)
 
-	fakeNode := v1.Node{
-		TypeMeta:   metav1.TypeMeta{Kind: "Node"},
-		ObjectMeta: metav1.ObjectMeta{Name: myNodeName},
-		Spec:       v1.NodeSpec{},
-		Status:     v1.NodeStatus{},
+	c.maxENI++
+	c.tryReconcileCNINodeFeatures(ctx)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.Equal(t, []rcscheme.Feature{{Name: rcscheme.SecurityGroupsForPods}}, cni.Spec.Features)
+}
+
+func TestInheritedSGPRefreshesCustomNetworkingAtCapacity(t *testing.T) {
+	m := setup(t)
+	node, cni := featureObjects()
+	sgp := rcscheme.Feature{Name: rcscheme.SecurityGroupsForPods}
+	inherited := []rcscheme.Feature{sgp, {Name: rcscheme.CustomNetworking, Value: "config-a"}}
+	cni.Spec.Features = inherited
+	c := &IPAMContext{
+		awsClient:           m.awsutils,
+		k8sClient:           featureClient(t, node, cni).Build(),
+		myNodeName:          node.Name,
+		enableIPv4:          true,
+		useCustomNetworking: true,
+		maxENI:              1,
+		unmanagedENI:        []int{0},
+		dataStoreAccess:     testDatastore(),
 	}
-	m.k8sClient.Create(ctx, &fakeNode)
+	ctx := t.Context()
+	key := client.ObjectKeyFromObject(node)
+	ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+	require.NoError(t, ds.AddENI(primaryENIid, 0, true, false, false, 0, ""))
+	c.tryReconcileCNINodeFeatures(ctx)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.Equal(t, inherited, cni.Spec.Features)
 
-	fakeCNINode := rcscheme.CNINode{
-		ObjectMeta: metav1.ObjectMeta{Name: fakeNode.Name},
+	m.awsutils.EXPECT().GetInstanceID().Return("i-b")
+	c.enablePodENI = true
+	c.tryReconcileCNINodeFeatures(ctx)
+	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
+	require.ElementsMatch(t, []rcscheme.Feature{sgp, {Name: rcscheme.CustomNetworking, Value: "config-b"}}, cni.Spec.Features)
+}
+
+func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ipv6, trunk bool
+		interval    time.Duration
+	}{
+		{"IPv6 waiting for trunk", true, false, ipPoolMonitorInterval},
+		{"IPv6 attached trunk", true, true, nodeIPPoolReconcileInterval},
+		{"IPv4 attached trunk at capacity", false, true, ipPoolMonitorInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setup(t)
+			node, cni := featureObjects()
+			c := &IPAMContext{
+				awsClient:              m.awsutils,
+				k8sClient:              featureClient(t, node).Build(),
+				myNodeName:             node.Name,
+				enablePodENI:           true,
+				enableIPv6:             tc.ipv6,
+				enableIPv4:             !tc.ipv6,
+				useCustomNetworking:    !tc.ipv6,
+				maxENI:                 1,
+				unmanagedENI:           []int{0},
+				dataStoreAccess:        testDatastore(),
+				disableENIProvisioning: true,
+			}
+			m.awsutils.EXPECT().GetInstanceID().Return("i-b").AnyTimes()
+			if tc.trunk {
+				ds := c.dataStoreAccess.GetDataStore(defaultNetworkCard)
+				require.NoError(t, ds.AddENI(secENIid, 1, false, true, false, 0, ""))
+			} else {
+				m.awsutils.EXPECT().DescribeAllENIs(gomock.Any()).Return(awsutils.DescribeAllENIsResult{}, nil).AnyTimes()
+			}
+
+			old := cni.DeepCopy()
+			old.UID = "old"
+			old.OwnerReferences[0].UID = "node-a"
+			require.NoError(t, c.k8sClient.Create(t.Context(), old))
+			c.tryReconcileCNINodeFeatures(t.Context())
+			require.NoError(t, c.k8sClient.Get(t.Context(), client.ObjectKeyFromObject(node), old))
+			require.Empty(t, old.Spec.Features)
+			require.NoError(t, c.k8sClient.Delete(t.Context(), old))
+			cni.UID = "replacement"
+			require.NoError(t, c.k8sClient.Create(t.Context(), cni))
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*tc.interval)
+				defer cancel()
+				c.lastNodeIPPoolAction = time.Now()
+				c.StartNodeIPPoolManager(ctx)
+			})
+			require.NoError(t, c.k8sClient.Get(t.Context(), client.ObjectKeyFromObject(node), cni))
+			want := []rcscheme.Feature{{Name: rcscheme.SecurityGroupsForPods}}
+			if !tc.ipv6 {
+				want = append(want, rcscheme.Feature{Name: rcscheme.CustomNetworking, Value: "config-b"})
+			}
+			require.ElementsMatch(t, want, cni.Spec.Features)
+		})
 	}
-
-	err := m.k8sClient.Create(ctx, &fakeCNINode)
-	assert.NoError(t, err)
-
-	_ = mockContext.dataStoreAccess.GetDataStore(defaultNetworkCard).AddENI("eni-1", 1, true, false, false, networkutils.CalculateRouteTableId(1, 0), "")
-	// If ENABLE_POD_ENI is not set, nothing happens
-	mockContext.tryEnableSecurityGroupsForPods(ctx)
-
-	mockContext.enablePodENI = true
-	mockContext.tryEnableSecurityGroupsForPods(ctx)
-	var notUpdatedNode corev1.Node
-	NodeKey := types.NamespacedName{
-		Namespace: "",
-		Name:      myNodeName,
-	}
-	err = m.k8sClient.Get(ctx, NodeKey, &notUpdatedNode)
-	assert.NoError(t, err)
-	var cniNode rcscheme.CNINode
-
-	err = mockContext.k8sClient.Get(ctx, types.NamespacedName{
-		Name: fakeNode.Name,
-	}, &cniNode)
-	assert.NoError(t, err)
-
-	contained := lo.ContainsBy(cniNode.Spec.Features, func(addedFeature rcscheme.Feature) bool {
-		return rcscheme.SecurityGroupsForPods == addedFeature.Name && addedFeature.Value == ""
-	})
-	assert.False(t, contained, "CNINode should not be updated when there is no room for a trunk ENI")
-	assert.Equal(t, 0, len(cniNode.Spec.Features))
-
-	// Make room for trunk ENI
-	mockContext.maxENI = 4
-	mockContext.tryEnableSecurityGroupsForPods(ctx)
-
-	err = mockContext.k8sClient.Get(ctx, types.NamespacedName{
-		Name: fakeNode.Name,
-	}, &cniNode)
-	assert.NoError(t, err)
-
-	contained = lo.ContainsBy(cniNode.Spec.Features, func(addedFeature rcscheme.Feature) bool {
-		return rcscheme.SecurityGroupsForPods == addedFeature.Name && addedFeature.Value == ""
-	})
-	assert.True(t, contained, "CNINode should be updated when there is room for a trunk ENI")
-	assert.Equal(t, 1, len(cniNode.Spec.Features))
 }
 
 func TestIsConfigValid(t *testing.T) {
@@ -2686,128 +2727,6 @@ func TestAnnotatePod(t *testing.T) {
 	// Test that delete on a non-existant pod fails without crashing
 	err = mockContext.AnnotatePod("no-exist-name", "no-exist-namespace", "ip-address", "", ipTwo)
 	assert.NoError(t, err)
-}
-
-func TestAddFeatureToCNINode(t *testing.T) {
-	m := setup(t)
-	defer m.ctrl.Finish()
-	ctx := context.Background()
-
-	nodeName := "fake-node-name"
-	key := types.NamespacedName{
-		Name: nodeName,
-	}
-
-	tests := []struct {
-		testFeatures      []rcscheme.Feature
-		testFeatureLength int
-		sgp               bool
-		customNet         bool
-		msg               string
-	}{
-		{
-			testFeatures: []rcscheme.Feature{
-				{
-					Name:  rcscheme.SecurityGroupsForPods,
-					Value: "",
-				},
-			},
-			testFeatureLength: 1,
-			sgp:               true,
-			customNet:         false,
-			msg:               "test adding one new feature to CNINode",
-		},
-		{
-			testFeatures: []rcscheme.Feature{
-				{
-					Name:  rcscheme.SecurityGroupsForPods,
-					Value: "",
-				},
-				{
-					Name:  rcscheme.CustomNetworking,
-					Value: "default",
-				},
-			},
-			testFeatureLength: 2,
-			sgp:               true,
-			customNet:         true,
-			msg:               "test adding two new feature to CNINode",
-		},
-		{
-			testFeatures: []rcscheme.Feature{
-				{
-					Name:  rcscheme.SecurityGroupsForPods,
-					Value: "",
-				},
-				{
-					Name:  rcscheme.CustomNetworking,
-					Value: "default",
-				},
-			},
-			testFeatureLength: 2,
-			sgp:               true,
-			customNet:         true,
-			msg:               "test adding duplicated features to CNINode",
-		},
-		{
-			testFeatures: []rcscheme.Feature{
-				{
-					Name:  rcscheme.SecurityGroupsForPods,
-					Value: "",
-				},
-				{
-					Name:  rcscheme.CustomNetworking,
-					Value: "update",
-				},
-			},
-			testFeatureLength: 2,
-			sgp:               true,
-			customNet:         true,
-			msg:               "test updating existing feature to CNINode",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.msg, func(t *testing.T) {
-			mockContext := &IPAMContext{
-				awsClient:       m.awsutils,
-				k8sClient:       m.k8sClient,
-				numNetworkCards: 1,
-			}
-
-			nodeName := "fake-node-name"
-			mockContext.myNodeName = nodeName
-			fakeCNINode := &rcscheme.CNINode{
-				ObjectMeta: metav1.ObjectMeta{Name: nodeName, Namespace: ""},
-			}
-			// don't check error and let it fail open since we need to create CNINode in test Runner
-			mockContext.k8sClient.Create(ctx, fakeCNINode)
-
-			var sgpValue, cnValue string
-			var err error
-			for _, feature := range tt.testFeatures {
-				err = mockContext.AddFeatureToCNINode(ctx, feature.Name, feature.Value)
-				assert.NoError(t, err)
-				if feature.Name == rcscheme.SecurityGroupsForPods {
-					sgpValue = feature.Value
-				} else if feature.Name == rcscheme.CustomNetworking {
-					cnValue = feature.Value
-				}
-			}
-			var wantedCNINode rcscheme.CNINode
-			err = mockContext.k8sClient.Get(ctx, key, &wantedCNINode)
-			assert.NoError(t, err)
-			assert.True(t, len(wantedCNINode.Spec.Features) == tt.testFeatureLength)
-			containedSGP := lo.ContainsBy(wantedCNINode.Spec.Features, func(addedFeature rcscheme.Feature) bool {
-				return rcscheme.SecurityGroupsForPods == addedFeature.Name && addedFeature.Value == sgpValue
-			})
-			containedCN := lo.ContainsBy(wantedCNINode.Spec.Features, func(addedFeature rcscheme.Feature) bool {
-				return rcscheme.CustomNetworking == addedFeature.Name && addedFeature.Value == cnValue
-			})
-			assert.True(t, containedSGP == tt.sgp)
-			assert.True(t, containedCN == tt.customNet)
-		})
-	}
 }
 
 func TestPodENIErrInc(t *testing.T) {
