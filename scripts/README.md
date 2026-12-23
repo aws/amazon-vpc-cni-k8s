@@ -45,10 +45,9 @@ The following steps cover how to manually run the performance tests:
     - Replace `K8S_VERSION_PLACEHOLDER` with the same `EKS_CLUSTER_VERSION` used for the AMI.
     - Replace `managedNodeGroups.ami` with the AMI value derived above for your EKS version of choice.
     - Replace `maxPods` and `managedNodeGroups.instanceType` with your values of choice. 
-4. Create the cluster with `eksctl create cluster -f $CLUSTER_CONFIG`, where `CLUSTER_CONFIG` is the template you modified above.
+4. Create the cluster with `eksctl create cluster -f $CLUSTER_CONFIG`, where `CLUSTER_CONFIG` is the template you modified above. The template installs metrics-server as an EKS add-on.
 5. Deploy the cluster autoscaler with: `kubectl create -f scripts/test/config/cluster-autoscaler-autodiscover.yml`
-6. Deploy the metrics server with: `kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml`
-7. Apply the latest CNI manifest with `kubectl apply -f config/master/aws-vpc-cni.yaml`
-8. Modify the init/main container image in the `aws-node` daemonset with your image of choice.
-9. Deploy a performance deployment, i.e. `kubectl apply -f testdata/deploy-130-pods.yaml`
-10. Collect statistics
+6. Apply the latest CNI manifest with `kubectl apply -f config/master/aws-vpc-cni.yaml`
+7. Modify the init/main container image in the `aws-node` daemonset with your image of choice.
+8. Deploy a performance deployment, i.e. `kubectl apply -f testdata/deploy-130-pods.yaml`
+9. Collect statistics

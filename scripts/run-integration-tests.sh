@@ -333,6 +333,7 @@ if [[ "$RUN_PERFORMANCE_TESTS" == true ]]; then
     echo "Running performance tests on current image"
     echo ""
     install_cw_agent
+    wait_for_metrics_api
     START=$SECONDS
     run_performance_test 130
     run_performance_test 730
