@@ -22,6 +22,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/vishvananda/netlink"
 
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/hostipamwrapper"
 	mock_ipam "github.com/aws/amazon-vpc-cni-k8s/pkg/hostipamwrapper/mocks"
 	mock_iptables "github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper/mocks"
 	mock_netlink "github.com/aws/amazon-vpc-cni-k8s/pkg/netlinkwrapper/mocks"
@@ -122,37 +123,12 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 	return nil
 }
 
-// SetupDelExpectV4 has all the mock EXPECT required when a container is deleted
-func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
-	nsParent, err := _ns.GetCurrentNS()
-	if err != nil {
-		return err
-	}
-
-	ec.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
-
-	ec.Ns.(*mock_ns.MockNS).EXPECT().WithNetNSPath(ec.NsPath, gomock.Any()).Do(func(_nsPath string, f func(_ns.NetNS) error) {
-		f(nsParent)
-	}).Return(nil)
-
-	ec.Link.(*mock_netlink.MockNetLink).EXPECT().LinkByName(egressIPv4InterfaceName).Return(
-		&netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{
-				Name:  egressIPv4InterfaceName,
-				Index: 2,
-			},
-		}, nil)
-
-	ec.Link.(*mock_netlink.MockNetLink).EXPECT().AddrList(gomock.Any(), netlink.FAMILY_V4).Return(
-		[]netlink.Addr{
-			{
-				IPNet: &net.IPNet{
-					IP:   net.ParseIP("169.254.172.10"),
-					Mask: net.CIDRMask(22, 32),
-				},
-				LinkIndex: 2,
-			},
-		}, nil)
+// SetupDelExpect has all the mock EXPECT required when a container is deleted. DEL must look up the IP
+// host-local holds for the container, flush the conntrack flows keyed on it, and only then release it;
+// a failed flush marks the IP dirty before the release.
+// The returned flag tells whether the IP was already marked dirty when ExecDel released it.
+func SetupDelExpect(ec egressContext, chain, containerID, podIP string, family netlink.InetFamily, actualIptablesDel *[]string, actualFilters *[]netlink.CustomConntrackFilter, flushErr error) *bool {
+	lookup := ec.Ipam.(*mock_ipam.MockHostIpam).EXPECT().AllocatedIPs(gomock.Any(), containerID, "eth0").Return([]net.IP{net.ParseIP(podIP)}, nil)
 
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("nat", "POSTROUTING", gomock.Any()).Do(
 		func(arg1 interface{}, arg2 interface{}, arg3 ...interface{}) {
@@ -161,21 +137,32 @@ func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 				actualResult += " " + arg.(string)
 			}
 			*actualIptablesDel = append(*actualIptablesDel, actualResult)
-		}).Return(nil).AnyTimes()
+		}).Return(nil).After(lookup)
 
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("nat", gomock.Any()).Do(
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("nat", chain).Do(
 		func(arg1 interface{}, arg2 interface{}) {
 			actualResult := arg1.(string) + " " + arg2.(string)
 			*actualIptablesDel = append(*actualIptablesDel, "clear chain "+actualResult)
-		}).Return(nil).AnyTimes()
+		}).Return(nil)
 
-	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().DeleteChain("nat", gomock.Any()).Do(
+	snatGone := ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().DeleteChain("nat", chain).Do(
 		func(arg1 interface{}, arg2 interface{}) {
 			actualResult := arg1.(string) + " " + arg2.(string)
 			*actualIptablesDel = append(*actualIptablesDel, "del chain "+actualResult)
-		}).Return(nil).AnyTimes()
+		}).Return(nil)
 
-	return nil
+	// SNAT goes first, so no packet can re-create a NATed entry between the flush and the release
+	flush := ec.Link.(*mock_netlink.MockNetLink).EXPECT().ConntrackDeleteFilters(netlink.ConntrackTableType(netlink.ConntrackTable), family, gomock.Any()).DoAndReturn(
+		func(_ netlink.ConntrackTableType, _ netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
+			*actualFilters = append(*actualFilters, filters...)
+			return 1, flushErr
+		}).After(snatGone)
+	dirtyAtRelease := new(bool)
+	ec.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ExecDel("host-local", gomock.Any()).DoAndReturn(func(_ string, netconf []byte) error {
+		*dirtyAtRelease, _ = hostipamwrapper.IsDirty(netconf, net.ParseIP(podIP))
+		return nil
+	}).After(flush)
+	return dirtyAtRelease
 }
 
 // SetupAddExpectV6 has all the mock EXPECT required when a container is added
@@ -274,62 +261,6 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 		}
 		*actualIptablesRules = append(*actualIptablesRules, actualResult)
 	}).Return(nil).Times(3)
-
-	return nil
-}
-
-// SetupDelExpectV6 has all the mock EXPECT required when a container is deleted
-func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string) error {
-	nsParent, err := _ns.GetCurrentNS()
-	if err != nil {
-		return err
-	}
-
-	c.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
-
-	c.Ns.(*mock_ns.MockNS).EXPECT().WithNetNSPath(c.NsPath, gomock.Any()).Do(func(_nsPath string, f func(_ns.NetNS) error) {
-		f(nsParent)
-	}).Return(nil)
-
-	c.Link.(*mock_netlink.MockNetLink).EXPECT().LinkByName(egressIPv6InterfaceName).Return(
-		&netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{
-				Name:  egressIPv6InterfaceName,
-				Index: 2,
-			},
-		}, nil)
-
-	c.Link.(*mock_netlink.MockNetLink).EXPECT().AddrList(gomock.Any(), netlink.FAMILY_V6).Return(
-		[]netlink.Addr{
-			{
-				IPNet: &net.IPNet{
-					IP:   net.ParseIP("fd00::10"),
-					Mask: net.CIDRMask(8, 128),
-				},
-				LinkIndex: 2,
-			},
-		}, nil).AnyTimes()
-
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("nat", "POSTROUTING", gomock.Any()).Do(
-		func(arg1 interface{}, arg2 interface{}, arg3 ...interface{}) {
-			actualResult := arg1.(string) + " " + arg2.(string)
-			for _, arg := range arg3 {
-				actualResult += " " + arg.(string)
-			}
-			*actualIptablesDel = append(*actualIptablesDel, actualResult)
-		}).Return(nil).AnyTimes()
-
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ClearChain("nat", chain).Do(
-		func(arg1 interface{}, arg2 interface{}) {
-			actualResult := arg1.(string) + " " + arg2.(string)
-			*actualIptablesDel = append(*actualIptablesDel, "clear chain "+actualResult)
-		}).Return(nil).AnyTimes()
-
-	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().DeleteChain("nat", chain).Do(
-		func(arg1 interface{}, arg2 interface{}) {
-			actualResult := arg1.(string) + " " + arg2.(string)
-			*actualIptablesDel = append(*actualIptablesDel, "del chain "+actualResult)
-		}).Return(nil).AnyTimes()
 
 	return nil
 }
