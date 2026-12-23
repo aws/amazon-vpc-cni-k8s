@@ -209,6 +209,20 @@ func (mr *MockNetworkAPIsMockRecorder) UpdateExternalServiceIpRules(arg0, arg1 i
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateExternalServiceIpRules", reflect.TypeOf((*MockNetworkAPIs)(nil).UpdateExternalServiceIpRules), arg0, arg1)
 }
 
+// SetSNATExcludedMACs mocks base method.
+func (m *MockNetworkAPIs) SetSNATExcludedMACs(arg0 []string) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetSNATExcludedMACs", arg0)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// SetSNATExcludedMACs indicates an expected call of SetSNATExcludedMACs.
+func (mr *MockNetworkAPIsMockRecorder) SetSNATExcludedMACs(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetSNATExcludedMACs", reflect.TypeOf((*MockNetworkAPIs)(nil).SetSNATExcludedMACs), arg0)
+}
+
 // UpdateHostSNATRules mocks base method.
 func (m *MockNetworkAPIs) UpdateHostSNATRules(arg0 []string, arg1 string, arg2 *net.IP, arg3 bool) error {
 	m.ctrl.T.Helper()

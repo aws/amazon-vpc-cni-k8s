@@ -187,6 +187,9 @@ type APIs interface {
 	// GetPrimaryENImac returns the mac address of the primary ENI
 	GetPrimaryENImac() string
 
+	// GetNonENIInterfaceMACs returns the MAC addresses of the interfaces that are not ENIs
+	GetNonENIInterfaceMACs() ([]string, error)
+
 	// SetUnmanagedENIs sets the list of unmanaged ENI IDs
 	SetUnmanagedENIs(eniIDs []string)
 
@@ -286,7 +289,21 @@ type EC2InstanceMetadataCache struct {
 	// refusals records the subnets EC2 refused for lack of addresses, for the eks_insight
 	// metric. A nil recorder records nothing, which is what a cache built without one does.
 	refusals *eksinsight.Refusals
+
+	// ifaceClass caches which interfaces are ENIs and which are not, keyed by lower-case MAC. Only conclusive results
+	// are stored, so an interface that cannot be classified yet is looked up again on the next call.
+	ifaceClass   map[string]ifaceClass
+	ifaceClassMu sync.Mutex
+	// physicalMACs lists the MACs of the physical network interfaces of the host. Replaceable in tests.
+	physicalMACs func() ([]string, error)
 }
+
+type ifaceClass int
+
+const (
+	ifaceIsENI ifaceClass = iota + 1
+	ifaceIsNotENI
+)
 
 // sagemakerMetadata holds SageMaker HyperPod state. On HyperPod nodes the ENI attach is
 // delegated to sagemaker:AttachClusterNodeNetworkInterface instead of ec2:AttachNetworkInterface.
@@ -800,15 +817,135 @@ func (cache *EC2InstanceMetadataCache) GetAttachedENIs() (eniList []ENIMetadata,
 	}
 	log.Debugf("Total number of interfaces found: %d ", len(macs))
 
-	enis := make([]ENIMetadata, len(macs))
+	enis := make([]ENIMetadata, 0, len(macs))
 	// retrieve the attached ENIs
-	for i, mac := range macs {
-		enis[i], err = cache.getENIMetadata(mac)
+	for _, mac := range macs {
+		if cache.isNonENIInterface(ctx, mac) {
+			continue
+		}
+		eni, err := cache.getENIMetadata(mac)
 		if err != nil {
 			return nil, errors.Wrapf(err, "get attached ENIs: failed to retrieve ENI metadata for ENI: %s", mac)
 		}
+		enis = append(enis, eni)
 	}
 	return enis, nil
+}
+
+func (cache *EC2InstanceMetadataCache) getIfaceClass(mac string) (ifaceClass, bool) {
+	cache.ifaceClassMu.Lock()
+	defer cache.ifaceClassMu.Unlock()
+	class, ok := cache.ifaceClass[strings.ToLower(mac)]
+	return class, ok
+}
+
+func (cache *EC2InstanceMetadataCache) setIfaceClass(mac string, class ifaceClass) {
+	cache.ifaceClassMu.Lock()
+	defer cache.ifaceClassMu.Unlock()
+	if cache.ifaceClass == nil {
+		cache.ifaceClass = map[string]ifaceClass{}
+	}
+	cache.ifaceClass[strings.ToLower(mac)] = class
+}
+
+// isNonENIInterface returns true for an interface that is not an ENI. IMDS has no interface-id for it and EC2 does
+// not list an ENI with its MAC attached to this instance. Any other missing interface-id, or a failed EC2 lookup,
+// returns false and is left to getENIMetadata to report, so a transient IMDS 404 on a real ENI is never mistaken for
+// a detached ENI. Only conclusive answers are cached: a MAC never changes from ENI to non-ENI or back, so an interface
+// is looked up at most once, and an interface that cannot be classified yet is looked up again next time.
+func (cache *EC2InstanceMetadataCache) isNonENIInterface(ctx context.Context, mac string) bool {
+	if class, ok := cache.getIfaceClass(mac); ok {
+		return class == ifaceIsNotENI
+	}
+	_, err := cache.imds.GetInterfaceID(ctx, mac)
+	if err == nil {
+		cache.setIfaceClass(mac, ifaceIsENI)
+		return false
+	}
+	if !IsNotFound(err) {
+		return false
+	}
+	result, err := cache.ec2SVC.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{
+		Filters: []ec2types.Filter{
+			{Name: aws.String("mac-address"), Values: []string{mac}},
+			{Name: aws.String("attachment.instance-id"), Values: []string{cache.instanceID}},
+		},
+	})
+	prometheusmetrics.Ec2ApiReq.WithLabelValues("DescribeNetworkInterfaces").Inc()
+	if err != nil {
+		awsAPIErrInc("DescribeNetworkInterfaces", err)
+		return false
+	}
+	if len(result.NetworkInterfaces) != 0 {
+		return false
+	}
+	log.Infof("Interface %s is not an ENI, ignoring it", mac)
+	cache.setIfaceClass(mac, ifaceIsNotENI)
+	return true
+}
+
+// GetNonENIInterfaceMACs returns the MAC addresses of the interfaces that are not ENIs. It only reads IMDS and EC2
+// when a physical interface that has not been classified yet shows up, so a node whose interfaces did not change
+// costs no calls.
+func (cache *EC2InstanceMetadataCache) GetNonENIInterfaceMACs() ([]string, error) {
+	listMACs := cache.physicalMACs
+	if listMACs == nil {
+		listMACs = physicalInterfaceMACs
+	}
+	hostMACs, err := listMACs()
+	if err != nil {
+		return nil, err
+	}
+	var unclassified []string
+	for _, mac := range hostMACs {
+		if _, ok := cache.getIfaceClass(mac); !ok {
+			unclassified = append(unclassified, mac)
+		}
+	}
+	if len(unclassified) > 0 {
+		ctx := context.TODO()
+		imdsMACs, err := cache.imds.GetMACs(ctx)
+		if err != nil {
+			awsAPIErrInc("GetMACs", err)
+			return nil, err
+		}
+		listed := make(map[string]bool, len(imdsMACs))
+		for _, mac := range imdsMACs {
+			listed[strings.ToLower(mac)] = true
+		}
+		for _, mac := range unclassified {
+			if listed[mac] {
+				cache.isNonENIInterface(ctx, mac)
+			}
+		}
+	}
+	var nonENIMACs []string
+	for _, mac := range hostMACs {
+		if class, ok := cache.getIfaceClass(mac); ok && class == ifaceIsNotENI {
+			nonENIMACs = append(nonENIMACs, mac)
+		}
+	}
+	return nonENIMACs, nil
+}
+
+// physicalInterfaceMACs returns the lower-case MACs of the host interfaces backed by a device. Virtual interfaces
+// such as veth pairs, bridges and VLANs have no device, so they never trigger a lookup.
+func physicalInterfaceMACs() ([]string, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var macs []string
+	for _, intf := range interfaces {
+		if len(intf.HardwareAddr) == 0 {
+			continue
+		}
+		if _, err := os.Stat("/sys/class/net/" + intf.Name + "/device"); err != nil {
+			continue
+		}
+		macs = append(macs, strings.ToLower(intf.HardwareAddr.String()))
+	}
+	return macs, nil
 }
 
 func (cache *EC2InstanceMetadataCache) getENIMetadata(eniMAC string) (ENIMetadata, error) {
