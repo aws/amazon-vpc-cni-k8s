@@ -257,7 +257,7 @@ See the [cni-metrics-helper README](../cmd/cni-metrics-helper/README.md).
 
 ## Build Troubleshooting
 
-If you encouter build issues while building vpc cni, ensure you are logged into a docker registry.
+If you encounter build issues while building vpc cni, ensure you are logged into a docker registry.
 For e.g.
 
 ```

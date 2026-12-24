@@ -14,7 +14,7 @@ For self-managed clusters, the core requirement is Kubernetes v1.25 or later. Yo
 
 **Q) What are the different ways I can install and manage the VPC CNI?**
 
-AWS reccomends installing the VPC CNI using as an Amazon EKS Add-on. EKS will manage installing the add-on.
+AWS recommends installing the VPC CNI using as an Amazon EKS Add-on. EKS will manage installing the add-on.
 
 The VPC CNI can alternatively be installed using a helm chart, on EKS clusters or self-managed clusters.
 
