@@ -45,8 +45,8 @@ func (c *testClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 // withInsights gives ctx its own registry and refusal record on a hand-wound clock.
 func withInsights(ctx *IPAMContext) *testClock {
 	clk := &testClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	ctx.eksInsights = eksinsight.NewRegistry(20, clk.now)
-	ctx.eksRefusals = eksinsight.NewRefusals(clk.now)
+	ctx.eksInsights = eksinsight.NewRegistry(20, refusalGap, clk.now)
+	ctx.eksRefusals = eksinsight.NewRefusals(clk.now, refusalGap)
 	return clk
 }
 
@@ -184,7 +184,7 @@ func TestTheRegisteredRegistryIsTheOneWeRecordInto(t *testing.T) {
 	prometheusRegistered = false
 
 	c := &IPAMContext{}
-	c.eksInsights = eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, time.Now)
+	c.eksInsights = eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, refusalGap, time.Now)
 	prometheusRegister(c.eksInsights)
 
 	assert.Same(t, c.eksInsights, handed)
