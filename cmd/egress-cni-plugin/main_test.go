@@ -14,18 +14,27 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	"github.com/containernetworking/cni/pkg/types"
+	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/coreos/go-iptables/iptables"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 
 	mock_ipamwrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/hostipamwrapper/mocks"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
 	mock_iptables "github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper/mocks"
 	mock_netlinkwrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/netlinkwrapper/mocks"
 	mock_nswrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/nswrapper/mocks"
 	mock_procsyswrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/procsyswrapper/mocks"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/logger"
 	mock_veth "github.com/aws/amazon-vpc-cni-k8s/pkg/vethwrapper/mocks"
 )
 
@@ -149,6 +158,8 @@ func TestCmdDelV4(t *testing.T) {
 		Link:          mock_netlinkwrapper.NewMockNetLink(ctrl),
 	}
 
+	ec.SnatChain = snatChainV4
+
 	var actualIptablesDel []string
 	err := SetupDelExpectV4(ec, &actualIptablesDel)
 	assert.Nil(t, err)
@@ -217,10 +228,10 @@ func TestCmdAddV6(t *testing.T) {
 	expectIptablesRules := []string{
 		fmt.Sprintf("nat %s -d ff00::/8 -j ACCEPT -m comment --comment name: \"aws-cni\" id: \"%s\"", snatChainV6, containerIDV6),
 		fmt.Sprintf("nat %s -j SNAT --to-source 2600:: -m comment --comment name: \"aws-cni\" id: \"%s\" --random-fully", snatChainV6, containerIDV6),
-		fmt.Sprintf("nat POSTROUTING -s fd00::10 -j %s -m comment --comment name: \"aws-cni\" id: \"%s\"", snatChainV6, containerIDV6)}
+		fmt.Sprintf("nat POSTROUTING -s fd00::ac:10 -j %s -m comment --comment name: \"aws-cni\" id: \"%s\"", snatChainV6, containerIDV6)}
 	assert.EqualValues(t, expectIptablesRules, actualIptablesRules)
 
-	expectRouteAdd := []string{"{Ifindex: 100 Dst: fd00::10/128 Src: <nil> Gw: <nil> Flags: [] Table: 0 Realm: 0}"}
+	expectRouteAdd := []string{"{Ifindex: 100 Dst: fd00::ac:10/128 Src: <nil> Gw: <nil> Flags: [] Table: 0 Realm: 0}"}
 	assert.EqualValues(t, expectRouteAdd, actualRouteAdd)
 
 	expectRouteReplace := []string{"{Ifindex: 2 Dst: ::/0 Src: <nil> Gw: fe80::10 Flags: [] Table: 0 Realm: 0}"}
@@ -283,4 +294,205 @@ func TestCmdDelV6(t *testing.T) {
 		fmt.Sprintf("clear chain nat %s", snatChainV6),
 		fmt.Sprintf("del chain nat %s", snatChainV6)}
 	assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
+}
+
+func TestCleanupFailedAddReturnsFalseWhenSNATCleanupFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	src := net.ParseIP("169.254.172.10")
+	snatChain := "CNI-E4-test"
+	snatComment := `name: "aws-cni" id: "container-a"`
+	ec := egressContext{
+		IPTablesIface: ipt,
+		SnatChain:     snatChain,
+		SnatComment:   snatComment,
+		NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}},
+		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", src.String(), "-j", snatChain, "-m", "comment", "--comment", snatComment,
+	).Return(errors.New("iptables busy"))
+
+	assert.False(t, ec.cleanupFailedAdd(src))
+}
+
+func TestCleanupFailedAddReturnsTrueWhenSNATCleanupSucceeds(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	src := net.ParseIP("fd00::ac:10")
+	snatChain := "CNI-E6-test"
+	snatComment := `name: "aws-cni" id: "container-a"`
+	ec := egressContext{
+		IPTablesIface: ipt,
+		SnatChain:     snatChain,
+		SnatComment:   snatComment,
+		NetConf:       &NetConf{NetConf: types.NetConf{Name: "aws-cni"}},
+		Log:           logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", src.String(), "-j", snatChain, "-m", "comment", "--comment", snatComment,
+	).Return(nil)
+	ipt.EXPECT().ClearChain("nat", snatChain).Return(nil)
+	ipt.EXPECT().DeleteChain("nat", snatChain).Return(nil)
+
+	assert.True(t, ec.cleanupFailedAdd(src))
+}
+
+func TestCmdDelContinuesWhenStaleSNATCleanupFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	dataDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(dataDir, "aws-cni"), 0o755))
+	ec := egressContext{
+		IPTablesIface: ipt,
+		SnatChain:     snatChainV4,
+		SnatComment:   `name: "aws-cni" id: "containerId-123"`,
+		NetConf: &NetConf{
+			NetConf:     types.NetConf{Name: "aws-cni", IPAM: types.IPAM{Type: "host-local"}},
+			IfName:      egressIPv4InterfaceName,
+			IPAMDataDir: dataDir,
+		},
+		Log: logger.New(&logger.Configuration{LogLevel: "ERROR"}),
+	}
+
+	gomock.InOrder(
+		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, errors.New("xtables lock timeout")),
+		ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil),
+	)
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+
+	assert.NoError(t, ec.cmdDelEgress(true))
+}
+
+func TestCleanupFailedAddReleasesWhenIPTablesUnavailable(t *testing.T) {
+	ec := egressContext{SnatChain: "CNI-E4-test"}
+	assert.True(t, ec.cleanupFailedAdd(net.ParseIP("169.254.172.10")))
+}
+
+func TestAddReleasesIPAMWhenIPTablesUnavailable(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	ipam.EXPECT().ExecAdd("host-local", gomock.Any()).Return(&current.Result{
+		CNIVersion: "1.0.0",
+		IPs: []*current.IPConfig{{
+			Address: net.IPNet{
+				IP:   net.ParseIP("169.254.172.10"),
+				Mask: net.CIDRMask(22, 32),
+			},
+		}},
+	}, nil)
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+
+	ec := egressContext{
+		Ipam: ipam,
+		IptCreator: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+			return nil, errors.New("iptables unavailable")
+		},
+	}
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"mtu":"9001",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"},
+			"prevResult":{
+				"cniVersion":"1.0.0",
+				"interfaces":[{"name":"eth0","sandbox":"/var/run/netns/cni-test"}],
+				"ips":[{"version":"6","interface":0,"address":"2600:1f16:828:c404:af46:9f44:d2ea:4569/128"}],
+				"dns":{}
+			}
+		}`),
+	}
+
+	assert.ErrorContains(t, add(args, &ec), "iptables unavailable")
+}
+
+func TestCmdDelMissingNetnsReleasesIPAM(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+
+	missingNetns := filepath.Join(t.TempDir(), "missing-netns")
+	ns := mock_nswrapper.NewMockNS(ctrl)
+	ns.EXPECT().WithNetNSPath(missingNetns, gomock.Any()).Return(errors.New("netns not found"))
+
+	ec := egressContext{
+		Ns:            ns,
+		NsPath:        missingNetns,
+		Ipam:          ipam,
+		IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl),
+	}
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"}
+		}`),
+	}
+
+	assert.NoError(t, del(args, &ec))
+}
+
+func TestCmdDelMissingNetnsCleansStateFromSNATComment(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+
+	missingNetns := filepath.Join(t.TempDir(), "missing-netns")
+	ns := mock_nswrapper.NewMockNS(ctrl)
+	ns.EXPECT().WithNetNSPath(missingNetns, gomock.Any()).Return(errors.New("netns not found"))
+
+	src := net.ParseIP("169.254.172.10")
+	snatComment := `name: "aws-cni" id: "containerId-123"`
+	staleRule := `-A POSTROUTING -s 169.254.172.10/32 -j ` + snatChainV4 +
+		` -m comment --comment "name: \"aws-cni\" id: \"containerId-123\""`
+
+	ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{staleRule}, nil).Times(2)
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", "169.254.172.10/32", "-j", snatChainV4,
+		"-m", "comment", "--comment", snatComment,
+	).Return(nil)
+	ipt.EXPECT().Delete("nat", "POSTROUTING",
+		"-s", src.String(), "-j", snatChainV4, "-m", "comment", "--comment", snatComment,
+	).Return(nil)
+	ipt.EXPECT().ClearChain("nat", snatChainV4).Return(nil)
+	ipt.EXPECT().DeleteChain("nat", snatChainV4).Return(nil)
+
+	ec := egressContext{
+		Ns:            ns,
+		NsPath:        missingNetns,
+		Ipam:          ipam,
+		IPTablesIface: ipt,
+	}
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"}
+		}`),
+	}
+
+	assert.NoError(t, del(args, &ec))
 }

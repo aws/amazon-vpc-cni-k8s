@@ -15,6 +15,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"runtime"
 	"strconv"
 
@@ -23,6 +24,8 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	cniversion "github.com/containernetworking/cni/pkg/version"
 	"github.com/containernetworking/plugins/pkg/utils"
+
+	"github.com/aws/amazon-vpc-cni-k8s/cmd/egress-cni-plugin/snat"
 )
 
 var version string
@@ -83,7 +86,13 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 	// Invoke ipam del if err to avoid ip leak
 	defer func() {
 		if err != nil {
-			ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData)
+			releaseIPAM := true
+			if ec.TmpResult != nil && len(ec.TmpResult.IPs) > 0 {
+				releaseIPAM = ec.cleanupFailedAdd(ec.TmpResult.IPs[0].Address.IP)
+			}
+			if releaseIPAM {
+				_ = ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData)
+			}
 		}
 	}()
 	err = ec.hostLocalIpamAdd(args.StdinData)
@@ -92,6 +101,7 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return err
 	}
 
+	ec.ContainerID = args.ContainerID
 	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
 	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address, pod IPv6 egress for eks IPv4 cluster
 		if ec.NetConf.NodeIP == nil || !ec.NetConf.NodeIP.IsGlobalUnicast() {
@@ -106,6 +116,28 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 		err = ec.cmdAddEgressV4()
 	}
 	return err
+}
+
+// cleanupFailedAdd removes any host state created by a failed ADD. It returns
+// true only when IPAM can safely release the address.
+func (ec *egressContext) cleanupFailedAdd(ip net.IP) bool {
+	if ec.IPTablesIface == nil || ec.SnatChain == "" {
+		return true
+	}
+	cleanupSucceeded := true
+	if fallbackErr := ec.removeSourceFallback(); fallbackErr != nil {
+		ec.Log.Errorf("failed to clean up per-pod source rule for %s: %v", ip, fallbackErr)
+		cleanupSucceeded = false
+	}
+	if jumpErr := removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); jumpErr != nil {
+		ec.Log.Errorf("failed to clean up stale SNAT jumps for %s: %v", ip, jumpErr)
+		cleanupSucceeded = false
+	}
+	if snatErr := snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); snatErr != nil {
+		ec.Log.Errorf("failed to clean up SNAT state for %s: %v", ip, snatErr)
+		cleanupSucceeded = false
+	}
+	return cleanupSucceeded
 }
 
 func cmdDel(args *skel.CmdArgs) error {
@@ -126,11 +158,7 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return nil
 	}
 
-	if err = ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); err != nil {
-		ec.Log.Debugf("running IPAM plugin failed: %v", err)
-		return fmt.Errorf("running IPAM plugin failed: %v", err)
-	}
-
+	ec.ContainerID = args.ContainerID
 	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
 	var ipv4 bool
 	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address
@@ -145,5 +173,13 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		ec.NetConf.IfName = egressIPv4InterfaceName
 	}
 
-	return ec.cmdDelEgress(ipv4)
+	cmdErr := ec.cmdDelEgress(ipv4)
+	if cmdErr != nil {
+		return cmdErr
+	}
+	if ipamErr := ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); ipamErr != nil {
+		ec.Log.Debugf("running IPAM plugin failed: %v", ipamErr)
+		return fmt.Errorf("running IPAM plugin failed: %v", ipamErr)
+	}
+	return nil
 }

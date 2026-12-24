@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/netlinkwrapper/mock_netlink"
 	mock_netlinkwrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/netlinkwrapper/mocks"
 	mock_nswrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/nswrapper/mocks"
+	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
 )
 
 const (
@@ -1182,6 +1184,106 @@ func TestSetupHostNetworkWithIPv6Enabled(t *testing.T) {
 			},
 		},
 	}, mockIptables.(*mock_iptables.MockIptables).DataplaneState)
+}
+
+func TestSetupHostNetworkEgressSourceGuard(t *testing.T) {
+	v4Guard := cniutils.EgressSourceGuardRule(cniutils.EgressSubnetV4)
+	v6Guard := cniutils.EgressSourceGuardRule(cniutils.EgressSubnetV6)
+	tests := []struct {
+		name         string
+		v6Enabled    bool
+		v4Egress     bool
+		v6Egress     bool
+		preinstalled []string
+		want         [][]string
+	}{
+		{name: "ipv6 cluster with v4 egress", v6Enabled: true, v4Egress: true, want: [][]string{v4Guard}},
+		{name: "ipv6 cluster without v4 egress", v6Enabled: true},
+		{name: "ipv6 cluster ignores v6 egress", v6Enabled: true, v6Egress: true},
+		{name: "ipv4 cluster with v6 egress", v6Egress: true, want: [][]string{v6Guard}},
+		{name: "ipv4 cluster without v6 egress"},
+		{name: "ipv4 cluster ignores v4 egress", v4Egress: true},
+		{name: "rule added by plugin is not duplicated", v6Enabled: true, v4Egress: true,
+			preinstalled: v4Guard, want: [][]string{v4Guard}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl, mockNetLink, _, mockNS, mockIptables := setup(t)
+			defer ctrl.Finish()
+			mockConnmark := mock_networkutils.NewMockConnmark(ctrl)
+			mockConnmark.EXPECT().Cleanup().Return(nil).AnyTimes()
+			ipt := mockIptables.(*mock_iptables.MockIptables)
+			if test.preinstalled != nil {
+				assert.NoError(t, ipt.Insert("raw", "PREROUTING", 1, test.preinstalled...))
+			}
+
+			ln := &linuxNetwork{
+				useExternalSNAT:           true,
+				ipv4EgressEnabled:         test.v4Egress,
+				ipv6EgressEnabled:         test.v6Egress,
+				mtu:                       testMTU,
+				vethPrefix:                eniPrefix,
+				netLink:                   mockNetLink,
+				ns:                        mockNS,
+				connmark:                  mockConnmark,
+				egressSourceGuardLockPath: filepath.Join(t.TempDir(), "guard.lock"),
+				newIptables: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+					return mockIptables, nil
+				},
+			}
+			lookups := primaryLookupsIPv4
+			addr := &testEniIPNet
+			if test.v6Enabled {
+				lookups = primaryLookupsIPv6
+				addr = &testEniIP6Net
+			}
+			mockPrimaryInterfaceLookup(ctrl, mockNetLink, lookups)
+			mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
+			var mainENIRule netlink.Rule
+			mockNetLink.EXPECT().NewRule().Return(&mainENIRule)
+			mockNetLink.EXPECT().RuleDel(&mainENIRule)
+
+			assert.NoError(t, ln.SetupHostNetwork(nil, loopback, addr, false, test.v6Enabled))
+			assert.Equal(t, test.want, ipt.DataplaneState["raw"]["PREROUTING"])
+		})
+	}
+}
+
+func TestSetupHostNetworkEgressSourceGuardFailureDoesNotFail(t *testing.T) {
+	ctrl, mockNetLink, _, mockNS, _ := setup(t)
+	defer ctrl.Finish()
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ipt.EXPECT().Exists("filter", "FORWARD", gomock.Any()).Return(true, nil)
+	ipt.EXPECT().Exists("raw", "PREROUTING", gomock.Any()).Return(false, nil)
+	ipt.EXPECT().Insert("raw", "PREROUTING", 1, gomock.Any()).
+		Return(errors.New("iptables v1.8.4 (legacy): Couldn't load match `rpfilter':No such file or directory"))
+	ipt.EXPECT().List("raw", "PREROUTING").Return([]string{
+		`-A PREROUTING -s 169.254.172.10/32 ! -i veth-live -m comment --comment "AWS CNI egress source fallback id=live veth=veth-live" -j DROP`,
+		`-A PREROUTING -s 169.254.172.11/32 ! -i veth-gone -m comment --comment "AWS CNI egress source fallback id=gone veth=veth-gone" -j DROP`,
+	}, nil)
+	mockNetLink.EXPECT().LinkByName("veth-live").Return(&netlink.Veth{}, nil)
+	mockNetLink.EXPECT().LinkByName("veth-gone").Return(nil, errors.New("Link not found"))
+	ipt.EXPECT().Delete("raw", "PREROUTING", "-s", "169.254.172.11/32", "!", "-i", "veth-gone",
+		"-m", "comment", "--comment", "AWS CNI egress source fallback id=gone veth=veth-gone", "-j", "DROP").Return(nil)
+
+	ln := &linuxNetwork{
+		ipv4EgressEnabled:         true,
+		mtu:                       testMTU,
+		netLink:                   mockNetLink,
+		ns:                        mockNS,
+		egressSourceGuardLockPath: filepath.Join(t.TempDir(), "guard.lock"),
+		newIptables: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+			return ipt, nil
+		},
+	}
+	mockPrimaryInterfaceLookup(ctrl, mockNetLink, primaryLookupsIPv6)
+	mockNetLink.EXPECT().LinkSetMTU(gomock.Any(), testMTU).Return(nil)
+	var mainENIRule netlink.Rule
+	mockNetLink.EXPECT().NewRule().Return(&mainENIRule)
+	mockNetLink.EXPECT().RuleDel(&mainENIRule)
+	mockNetLink.EXPECT().RuleAdd(&mainENIRule)
+
+	assert.NoError(t, ln.SetupHostNetwork(nil, loopback, &testEniIP6Net, false, true))
 }
 
 func TestIncrementIPAddr(t *testing.T) {
