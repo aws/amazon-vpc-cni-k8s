@@ -1,12 +1,12 @@
 module github.com/aws/amazon-vpc-cni-k8s/test/agent
 
-go 1.26.6
+go 1.26.10
 
 require (
-	github.com/aws/amazon-vpc-cni-k8s v1.23.2
+	github.com/aws/amazon-vpc-cni-k8s v1.23.3
 	github.com/coreos/go-iptables v0.8.0
 	github.com/vishvananda/netlink v1.3.1
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.49.0
 )
 
 require (
