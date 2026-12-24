@@ -50,6 +50,83 @@ func TestGenerateJSONPlusBandwidthAndTuning(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// Validate that chaining a plugin only appends to the conflist, and does not change the plugins that are already in it
+func TestGenerateJSONChainedPluginKeepsConflist(t *testing.T) {
+	customConflist := t.TempDir() + "/custom.conflist"
+	require.NoError(t, os.WriteFile(customConflist, []byte(`{
+  "cniVersion": "0.4.0",
+  "cniVersions": ["0.3.1", "0.4.0"],
+  "name": "aws-cni",
+  "disableCheck": true,
+  "plugins": [
+    {"name": "aws-cni", "type": "aws-cni", "vethPrefix": "__VETHPREFIX__", "mtu": "__MTU__"},
+    {"type": "portmap", "capabilities": {"portMappings": true}, "snat": false, "conditionsV4": ["!", "-d", "192.0.2.0/24"]},
+    {"type": "tuning", "mtu": 1500, "allmulti": true},
+    {"type": "custom", "id": 9007199254740993}
+  ]
+}`), 0644))
+
+	generate := func(t *testing.T, conflist, bandwidth, disablePodV6 string) map[string]interface{} {
+		t.Setenv(envEnBandwidthPlugin, bandwidth)
+		t.Setenv(envDisablePodV6, disablePodV6)
+		out := t.TempDir() + "/10-aws.conflist"
+		require.NoError(t, generateJSON(conflist, out, getPrimaryIPMock))
+		file, err := os.Open(out)
+		require.NoError(t, err)
+		defer file.Close()
+		decoder := json.NewDecoder(file)
+		decoder.UseNumber()
+		var conf map[string]interface{}
+		require.NoError(t, decoder.Decode(&conf))
+		return conf
+	}
+
+	for _, tc := range []struct {
+		name, conflist, bandwidth, disablePodV6 string
+		chained                                 []string
+	}{
+		{"default conflist with bandwidth", awsConflist, "true", "false", []string{"bandwidth"}},
+		{"default conflist with tuning", awsConflist, "false", "true", []string{"tuning"}},
+		{"custom conflist with bandwidth", customConflist, "true", "false", []string{"bandwidth"}},
+		{"custom conflist with tuning", customConflist, "false", "true", []string{"tuning"}},
+		{"custom conflist with both", customConflist, "true", "true", []string{"bandwidth", "tuning"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := generate(t, tc.conflist, "false", "false")
+			got := generate(t, tc.conflist, tc.bandwidth, tc.disablePodV6)
+
+			plugins := got["plugins"].([]interface{})
+			kept := len(want["plugins"].([]interface{}))
+			var chained []string
+			for _, plugin := range plugins[kept:] {
+				chained = append(chained, plugin.(map[string]interface{})["type"].(string))
+			}
+			assert.Equal(t, tc.chained, chained)
+			got["plugins"] = plugins[:kept]
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+// Validate that a plugin is not chained to a conflist that has no plugins list, a plugin that is neither an object nor null, or data after the JSON object
+func TestGenerateJSONChainedPluginInvalidConflist(t *testing.T) {
+	t.Setenv(envEnBandwidthPlugin, "true")
+	t.Setenv(envDisablePodV6, "false")
+	for name, content := range map[string]string{
+		"no plugins":      `{"name": "aws-cni"}`,
+		"plugins object":  `{"name": "aws-cni", "plugins": {}}`,
+		"plugin number":   `{"name": "aws-cni", "plugins": [{"type": "aws-cni"}, 42]}`,
+		"null":            `null`,
+		"data after JSON": `{"name": "aws-cni", "plugins": []} {}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conflist := t.TempDir() + "/custom.conflist"
+			require.NoError(t, os.WriteFile(conflist, []byte(content), 0644))
+			assert.Error(t, generateJSON(conflist, devNull, getPrimaryIPMock))
+		})
+	}
+}
+
 // Validate setting environment POD_MTU/AWS_VPC_ENI_MTU, takes effect for egress-cni plugin
 func TestEgressCNIPluginIPv4EgressTakesMTUEnvVar(t *testing.T) {
 	_ = os.Setenv(envEnIPv4Egress, "true")

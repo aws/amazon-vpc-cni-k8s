@@ -37,6 +37,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -301,11 +302,29 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 	enBandwidthPlugin := utils.GetBoolAsStringEnvVar(envEnBandwidthPlugin, defaultEnBandwidthPlugin)
 	disablePodV6 := utils.GetBoolAsStringEnvVar(envDisablePodV6, defaultDisablePodV6)
 	if enBandwidthPlugin || disablePodV6 {
-		// Unmarshall current conflist into data
-		data := NetConfList{}
-		err = json.Unmarshal(byteValue, &data)
+		// The decoder stops after the first JSON value, so check the whole conflist first
+		err = isValidJSON(netconf)
 		if err != nil {
 			return err
+		}
+
+		// Decode current conflist into a map, to keep the plugin settings that NetConf does not define.
+		// UseNumber keeps each number as it is written in the conflist.
+		var data map[string]interface{}
+		decoder := json.NewDecoder(strings.NewReader(netconf))
+		decoder.UseNumber()
+		err = decoder.Decode(&data)
+		if err != nil {
+			return err
+		}
+		plugins, ok := data["plugins"].([]interface{})
+		if !ok {
+			return fmt.Errorf("%s has no plugins list", jsonFile)
+		}
+		for i, plugin := range plugins {
+			if _, ok := plugin.(map[string]interface{}); !ok && plugin != nil {
+				return fmt.Errorf("plugins.%d in %s is not a JSON object", i, jsonFile)
+			}
 		}
 
 		// Chain the bandwidth plugin when enabled
@@ -314,7 +333,7 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 				Type:         "bandwidth",
 				Capabilities: map[string]bool{"bandwidth": true},
 			}
-			data.Plugins = append(data.Plugins, &bwPlugin)
+			plugins = append(plugins, &bwPlugin)
 		}
 
 		// Chain the tuning plugin (configured to disable IPv6 in pod network namespace) when requested
@@ -327,10 +346,11 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 					"net.ipv6.conf.lo.disable_ipv6":      "1",
 				},
 			}
-			data.Plugins = append(data.Plugins, &tuningPlugin)
+			plugins = append(plugins, &tuningPlugin)
 		}
 
 		// Marshall data back into byteValue
+		data["plugins"] = plugins
 		byteValue, err = json.MarshalIndent(data, "", "  ")
 		if err != nil {
 			return err
