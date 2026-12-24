@@ -40,8 +40,10 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	log "github.com/sirupsen/logrus"
 
@@ -455,6 +457,17 @@ func _main() int {
 		log.WithError(err).Errorf("Failed to execute command: %s", cmd)
 		return 1
 	}
+
+	// The container runtime sends SIGTERM to PID 1 only, which is this process. Forward it to ipamd,
+	// so that it enters its terminating state, and exit cleanly.
+	shutdown := make(chan os.Signal, 1)
+	signal.Notify(shutdown, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		sig := <-shutdown
+		log.Infof("Received %s, forwarding it to the IPAM daemon and exiting", sig)
+		_ = ipamdDaemon.Process.Signal(sig)
+		os.Exit(0)
+	}()
 
 	log.Infof("Checking for IPAM connectivity... ")
 	if !waitForIPAM() {
