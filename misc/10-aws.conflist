@@ -28,7 +28,8 @@
          "dataDir": "__EGRESSPLUGINIPAMDATADIR__"
       },
       "pluginLogFile": "__EGRESSPLUGINLOGFILE__",
-      "pluginLogLevel": "__PLUGINLOGLEVEL__"
+      "pluginLogLevel": "__PLUGINLOGLEVEL__",
+      "capabilities": {"io.kubernetes.cri.pod-annotations": true}
     },
     {
       "type": "portmap",
