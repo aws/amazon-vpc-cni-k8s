@@ -22,11 +22,23 @@ function load_deveks_cluster_details() {
 
 function down-test-cluster() {
     echo -n "Deleting cluster  (this may take ~10 mins) ... "
-    if ! eksctl delete cluster "$CLUSTER_NAME" >>"$CLUSTER_MANAGE_LOG_PATH" 2>&1; then
-        echo "failed. Check $CLUSTER_MANAGE_LOG_PATH."
-        return 1
-    fi
-    echo "ok."
+    # Without --wait, eksctl exits 0 before the stack is deleted, and a failed delete leaks the cluster.
+    # Retry because EKS rejects the delete while a cluster update is in progress.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        if eksctl delete cluster "$CLUSTER_NAME" --wait "$@" >>"$CLUSTER_MANAGE_LOG_PATH" 2>&1; then
+            echo "ok."
+            return 0
+        fi
+        echo "attempt $attempt failed:"
+        tail -n 20 "$CLUSTER_MANAGE_LOG_PATH"
+        if (( attempt < 5 )); then
+            echo -n "retrying in 2 minutes ... "
+            sleep 120
+        fi
+    done
+    echo "failed. Check $CLUSTER_MANAGE_LOG_PATH."
+    return 1
 }
 
 function up-test-cluster() {
@@ -159,9 +171,7 @@ function deprovision_cluster() {
     elif [[ "${RUN_HYPERPOD_TEST:-}" == true ]]; then
         down-hyperpod-cluster || deprovision_status=$?
     elif [[ "$RUN_BOTTLEROCKET_TEST" == true ]]; then
-        eksctl delete cluster "$CLUSTER_NAME" --disable-nodegroup-eviction || deprovision_status=$?
-    elif [[ "$RUN_PERFORMANCE_TESTS" == true ]]; then
-        eksctl delete cluster "$CLUSTER_NAME" || deprovision_status=$?
+        down-test-cluster --disable-nodegroup-eviction || deprovision_status=$?
     else
         down-test-cluster || deprovision_status=$?
     fi
