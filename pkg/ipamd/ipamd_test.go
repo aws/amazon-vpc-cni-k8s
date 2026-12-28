@@ -2483,6 +2483,8 @@ func TestCNINodeReconcileGivesUpOnAStalledPatch(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
 		defer cancel()
 		start := time.Now()
+		// Keeps the error log quiet. A file logger would start its rotation goroutine in this bubble, which never exits.
+		c.lastCNINodeReconcileErrLog = start
 		c.tryReconcileCNINodeFeatures(ctx)
 		require.Equal(t, 3*time.Second, time.Since(start))
 	})
