@@ -142,6 +142,9 @@ type APIs interface {
 	// GetIPv6PrefixesFromEC2 returns the IPv6 prefixes for a given ENI
 	GetIPv6PrefixesFromEC2(ctx context.Context, eniID string) (addrList []ec2types.Ipv6PrefixSpecification, err error)
 
+	// IsENIAttached calls EC2 to check whether a given ENI is attached to this instance
+	IsENIAttached(ctx context.Context, eniID string) (bool, error)
+
 	// DescribeAllENIs calls EC2 and returns a fully populated DescribeAllENIsResult struct and an error
 	DescribeAllENIs(ctx context.Context) (DescribeAllENIsResult, error)
 
@@ -1613,11 +1616,9 @@ func (cache *EC2InstanceMetadataCache) freeENI(ctx context.Context, eniName stri
 	return nil
 }
 
-// getENIAttachmentID calls EC2 to fetch the attachmentID of a given ENI
-func (cache *EC2InstanceMetadataCache) getENIAttachmentID(ctx context.Context, eniID string) (*string, error) {
-	eniIds := make([]*string, 0)
-	eniIds = append(eniIds, aws.String(eniID))
-	input := &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: aws.ToStringSlice(eniIds)}
+// describeENI calls EC2 to describe a given ENI
+func (cache *EC2InstanceMetadataCache) describeENI(ctx context.Context, eniID string) (*ec2types.NetworkInterface, error) {
+	input := &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: []string{eniID}}
 
 	start := time.Now()
 	result, err := cache.ec2SVC.DescribeNetworkInterfaces(ctx, input)
@@ -1639,16 +1640,39 @@ func (cache *EC2InstanceMetadataCache) getENIAttachmentID(ctx context.Context, e
 	if len(result.NetworkInterfaces) == 0 {
 		return nil, ErrNoNetworkInterfaces
 	}
-	firstNI := result.NetworkInterfaces[0]
+	return &result.NetworkInterfaces[0], nil
+}
 
+// getENIAttachmentID calls EC2 to fetch the attachmentID of a given ENI
+func (cache *EC2InstanceMetadataCache) getENIAttachmentID(ctx context.Context, eniID string) (*string, error) {
+	eni, err := cache.describeENI(ctx, eniID)
+	if err != nil {
+		return nil, err
+	}
 	// We cannot assume that the NetworkInterface.Attachment field is a non-nil
 	// pointer to a NetworkInterfaceAttachment struct.
 	// Ref: https://github.com/aws/amazon-vpc-cni-k8s/issues/914
-	var attachID *string
-	if firstNI.Attachment != nil {
-		attachID = firstNI.Attachment.AttachmentId
+	if eni.Attachment == nil {
+		return nil, nil
 	}
-	return attachID, nil
+	return eni.Attachment.AttachmentId, nil
+}
+
+// IsENIAttached calls EC2 to check whether a given ENI is attached to this instance. An ENI that is being
+// detached does not count as attached.
+func (cache *EC2InstanceMetadataCache) IsENIAttached(ctx context.Context, eniID string) (bool, error) {
+	eni, err := cache.describeENI(ctx, eniID)
+	if errors.Is(err, ErrENINotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	attachment := eni.Attachment
+	if attachment == nil || aws.ToString(attachment.InstanceId) != cache.instanceID {
+		return false, nil
+	}
+	return attachment.Status == ec2types.AttachmentStatusAttached || attachment.Status == ec2types.AttachmentStatusAttaching, nil
 }
 
 func (cache *EC2InstanceMetadataCache) deleteENI(ctx context.Context, eniName string, maxBackoffDelay time.Duration) error {

@@ -4851,6 +4851,7 @@ func newReconcileTestContext(m *testMocks, enis ...awsutils.ENIMetadata) (*IPAMC
 		primaryIP:       make(map[string]string),
 		maxENI:          4,
 		numNetworkCards: 1,
+		unmanagedENI:    []int{0},
 	}
 	c.dataStoreAccess = testDatastore()
 	c.reconcileCooldownCache.cache = make(map[string]time.Time)
@@ -4905,6 +4906,8 @@ func TestNodeIPPoolReconcileENIDetachReattachKeepsLiveIP(t *testing.T) {
 	m.awsutils.EXPECT().GetAttachedENIs().Return([]awsutils.ENIMetadata{primaryENI}, nil)
 	m.awsutils.EXPECT().GetAttachedENIs().Return(both, nil)
 
+	m.awsutils.EXPECT().IsENIAttached(gomock.Any(), secENIid).Return(false, nil)
+
 	c.nodeIPPoolReconcile(ctx, 0)
 	victimIP := *secENI.IPv4Addresses[1].PrivateIpAddress
 	ips, veths := assignReconcileTestPods(t, ds, "pod-a", "pod-b", "pod-c")
@@ -4918,6 +4921,73 @@ func TestNodeIPPoolReconcileENIDetachReattachKeepsLiveIP(t *testing.T) {
 	_, _, _, err := ds.AssignPodIPv4Address(datastore.IPAMKey{NetworkName: "net0", ContainerID: "pod-next", IfName: "eth0"},
 		datastore.IPAMMetadata{K8SPodNamespace: "default", K8SPodName: "pod-next"})
 	assert.ErrorIs(t, err, datastore.ErrNoAvailableIPInDataStore, "live pod's IP handed to a new pod after detach/re-attach")
+}
+
+func TestNodeIPPoolReconcileENIMissingFromIMDS(t *testing.T) {
+	tests := []struct {
+		name     string
+		withPods bool
+		imdsOnly bool
+		attached bool
+		ec2Err   error
+		wantKept bool
+	}{
+		{name: "EC2 reports it attached", withPods: true, attached: true, wantKept: true},
+		{name: "EC2 confirms the detach", withPods: true},
+		{name: "EC2 call fails", withPods: true, ec2Err: errors.New("some error")},
+		{name: "IMDS-only mode does not call EC2", withPods: true, imdsOnly: true},
+		{name: "ENI without pods does not call EC2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := setup(t)
+			defer m.ctrl.Finish()
+			ctx := context.Background()
+
+			primaryENI, secENI := getPrimaryENIMetadata(), getSecondaryENIMetadata()
+			both := []awsutils.ENIMetadata{primaryENI, secENI}
+			c, ds, netLink := newReconcileTestContext(m, both...)
+			m.awsutils.EXPECT().GetAttachedENIs().Return(both, nil)
+			m.awsutils.EXPECT().GetAttachedENIs().Return([]awsutils.ENIMetadata{primaryENI}, nil)
+			c.nodeIPPoolReconcile(ctx, 0)
+
+			victimIP := *secENI.IPv4Addresses[1].PrivateIpAddress
+			if tt.withPods {
+				_, veths := assignReconcileTestPods(t, ds, "pod-a", "pod-b", "pod-c")
+				netLink.EXPECT().LinkList().AnyTimes().Return(veths, nil)
+			}
+			if tt.imdsOnly {
+				t.Setenv(utils.EnvEnableImdsOnlyMode, "true")
+			} else if tt.withPods {
+				m.awsutils.EXPECT().IsENIAttached(gomock.Any(), secENIid).Return(tt.attached, tt.ec2Err)
+			}
+			c.nodeIPPoolReconcile(ctx, 0)
+
+			_, kept := ds.GetENIInfos().ENIs[secENIid]
+			assert.Equal(t, tt.wantKept, kept)
+			assert.Equal(t, tt.wantKept, isAllocated(ds, victimIP))
+		})
+	}
+}
+
+func TestNodeIPPoolReconcileRemovesENIThatBecameUnmanaged(t *testing.T) {
+	m := setup(t)
+	defer m.ctrl.Finish()
+	ctx := context.Background()
+
+	primaryENI, secENI := getPrimaryENIMetadata(), getSecondaryENIMetadata()
+	both := []awsutils.ENIMetadata{primaryENI, secENI}
+	unmanaged := false
+	m.awsutils.EXPECT().IsUnmanagedENI(secENIid).AnyTimes().DoAndReturn(func(string) bool { return unmanaged })
+	c, ds, netLink := newReconcileTestContext(m, both...)
+	m.awsutils.EXPECT().GetAttachedENIs().Times(2).Return(both, nil)
+	c.nodeIPPoolReconcile(ctx, 0)
+	_, veths := assignReconcileTestPods(t, ds, "pod-a", "pod-b", "pod-c")
+	netLink.EXPECT().LinkList().Return(veths, nil)
+
+	unmanaged = true
+	c.nodeIPPoolReconcile(ctx, 0)
+	assert.NotContains(t, ds.GetENIInfos().ENIs, secENIid)
 }
 
 func TestENIIPPoolReconcileUnassignReassignKeepsLiveIP(t *testing.T) {
