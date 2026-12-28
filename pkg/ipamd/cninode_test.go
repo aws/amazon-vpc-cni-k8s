@@ -54,9 +54,7 @@ func TestReconcileCNINodeSkipsStaleTargets(t *testing.T) {
 	}{
 		{"provider ID pending", func(n *corev1.Node, _ *rc.CNINode) { n.Spec.ProviderID = "" }},
 		{"previous instance", func(n *corev1.Node, _ *rc.CNINode) { n.Spec.ProviderID = "aws:///us-west-2a/i-a" }},
-		{"previous owner", func(_ *corev1.Node, c *rc.CNINode) { c.OwnerReferences[0].UID = "node-a" }},
 		{"different manager", func(_ *corev1.Node, c *rc.CNINode) { c.Spec.ManagedBy = rc.ManagedByEKSAutoMode }},
-		{"missing owner", func(_ *corev1.Node, c *rc.CNINode) { c.OwnerReferences = nil }},
 		{"deleting Node", func(n *corev1.Node, _ *rc.CNINode) { n.DeletionTimestamp, n.Finalizers = &now, []string{"hold"} }},
 		{"deleting CNINode", func(_ *corev1.Node, c *rc.CNINode) { c.DeletionTimestamp, c.Finalizers = &now, []string{"hold"} }},
 	} {
@@ -64,7 +62,9 @@ func TestReconcileCNINodeSkipsStaleTargets(t *testing.T) {
 			node, cni := featureObjects()
 			tc.mutate(node, cni)
 			k := featureClient(t, node, cni).Build()
-			require.NoError(t, reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", false, true))
+			skipped, err := reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", false, true)
+			require.NoError(t, err)
+			require.NotEmpty(t, skipped)
 			require.NoError(t, k.Get(t.Context(), client.ObjectKeyFromObject(node), cni))
 			require.Empty(t, cni.Spec.Features)
 		})
@@ -89,7 +89,11 @@ func TestReconcileCNINodeFeatures(t *testing.T) {
 			return cl.Patch(ctx, obj, patch, opts...)
 		},
 	}).Build()
-	reconcile := func() error { return reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", true, true) }
+	reconcile := func() error {
+		skipped, err := reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", true, true)
+		require.Empty(t, skipped)
+		return err
+	}
 	require.True(t, apierrors.IsNotFound(reconcile()))
 	require.NoError(t, k.Create(ctx, cni))
 	require.True(t, apierrors.IsConflict(reconcile()))
@@ -100,7 +104,41 @@ func TestReconcileCNINodeFeatures(t *testing.T) {
 	require.NoError(t, k.Update(ctx, cni))
 	require.NoError(t, reconcile())
 	require.Equal(t, 2, patches)
-	require.NoError(t, reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", false, true))
+	_, err := reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", false, true)
+	require.NoError(t, err)
 	require.NoError(t, k.Get(ctx, client.ObjectKeyFromObject(node), cni))
 	require.ElementsMatch(t, []rc.Feature{other, sgp}, cni.Spec.Features)
+}
+
+// A controller without node name reuse support can leave the previous owner on the CNINode for good.
+func TestReconcileCNINodeFeaturesWithPreviousOwner(t *testing.T) {
+	node, cni := featureObjects()
+	cni.OwnerReferences[0].UID = "node-a"
+	k := featureClient(t, node, cni).Build()
+	_, err := reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", true, true)
+	require.NoError(t, err)
+	require.NoError(t, k.Get(t.Context(), client.ObjectKeyFromObject(node), cni))
+	require.ElementsMatch(t, []rc.Feature{{Name: rc.SecurityGroupsForPods}, {Name: rc.CustomNetworking, Value: "config-b"}},
+		cni.Spec.Features)
+}
+
+// Only SecurityGroupsForPods needs a free slot for the trunk ENI.
+func TestReconcileCNINodeFeaturesWithoutTrunkSlot(t *testing.T) {
+	other := rc.Feature{Name: "Other"}
+	for name, customNetworking := range map[string]bool{"custom networking on": true, "custom networking off": false} {
+		t.Run(name, func(t *testing.T) {
+			node, cni := featureObjects()
+			cni.Spec.Features = []rc.Feature{other, {Name: rc.CustomNetworking, Value: "config-a"}}
+			k := featureClient(t, node, cni).Build()
+			skipped, err := reconcileCNINodeFeatures(t.Context(), k, node.Name, "i-b", customNetworking, false)
+			require.NoError(t, err)
+			require.Equal(t, "No slot available for a trunk ENI to be attached.", skipped)
+			require.NoError(t, k.Get(t.Context(), client.ObjectKeyFromObject(node), cni))
+			want := []rc.Feature{other}
+			if customNetworking {
+				want = append(want, rc.Feature{Name: rc.CustomNetworking, Value: "config-b"})
+			}
+			require.ElementsMatch(t, want, cni.Spec.Features)
+		})
+	}
 }

@@ -44,6 +44,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	testclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/apis/crd/v1alpha1"
 	eniconfigscheme "github.com/aws/amazon-vpc-cni-k8s/pkg/apis/crd/v1alpha1"
@@ -2421,9 +2422,11 @@ func TestCNINodeRequiresTrunkCapacity(t *testing.T) {
 	key := client.ObjectKeyFromObject(node)
 	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
 	require.Empty(t, cni.Spec.Features)
+	require.Equal(t, "No slot available for a trunk ENI to be attached.", c.lastCNINodeSkip)
 
 	c.maxENI++
 	c.tryReconcileCNINodeFeatures(ctx)
+	require.Empty(t, c.lastCNINodeSkip)
 	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
 	require.Equal(t, []rcscheme.Feature{{Name: rcscheme.SecurityGroupsForPods}}, cni.Spec.Features)
 }
@@ -2457,6 +2460,32 @@ func TestInheritedSGPRefreshesCustomNetworkingAtCapacity(t *testing.T) {
 	c.tryReconcileCNINodeFeatures(ctx)
 	require.NoError(t, c.k8sClient.Get(ctx, key, cni))
 	require.ElementsMatch(t, []rcscheme.Feature{sgp, {Name: rcscheme.CustomNetworking, Value: "config-b"}}, cni.Spec.Features)
+}
+
+// A stalled API server must not hold up nodeInit or the pool manager loop.
+func TestCNINodeReconcileGivesUpOnAStalledPatch(t *testing.T) {
+	m := setup(t)
+	m.awsutils.EXPECT().GetInstanceID().Return("i-b")
+	synctest.Test(t, func(t *testing.T) {
+		node, cni := featureObjects()
+		c := &IPAMContext{
+			awsClient: m.awsutils,
+			k8sClient: featureClient(t, node, cni).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}).Build(),
+			myNodeName:   node.Name,
+			enablePodENI: true,
+			enableIPv6:   true,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		start := time.Now()
+		c.tryReconcileCNINodeFeatures(ctx)
+		require.Equal(t, 3*time.Second, time.Since(start))
+	})
 }
 
 func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
@@ -2499,7 +2528,7 @@ func TestIPPoolManagerRecoversCNINodeFeatures(t *testing.T) {
 			require.NoError(t, c.k8sClient.Create(t.Context(), old))
 			c.tryReconcileCNINodeFeatures(t.Context())
 			require.NoError(t, c.k8sClient.Get(t.Context(), client.ObjectKeyFromObject(node), old))
-			require.Empty(t, old.Spec.Features)
+			require.NotEmpty(t, old.Spec.Features)
 			require.NoError(t, c.k8sClient.Delete(t.Context(), old))
 			cni.UID = "replacement"
 			require.NoError(t, c.k8sClient.Create(t.Context(), cni))

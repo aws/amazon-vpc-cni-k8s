@@ -15,44 +15,42 @@ package ipamd
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/eniconfig"
 	rc "github.com/aws/amazon-vpc-resource-controller-k8s/apis/vpcresources/v1alpha1"
 )
 
+// reconcileCNINodeFeatures publishes this node's features to its CNINode. If it does not request Security Groups for
+// Pods, it returns the reason.
 // Node names can be reused while the old instance and its CNINode still exist.
-func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, instanceID string, customNetworking, canRequestTrunk bool) error {
+func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, instanceID string, customNetworking, canRequestTrunk bool) (string, error) {
 	key := client.ObjectKey{Name: nodeName}
 	var node corev1.Node
 	if err := k.Get(ctx, key, &node); err != nil {
-		return err
+		return "", err
 	}
-	if node.DeletionTimestamp != nil || node.UID == "" || instanceID == "" ||
-		!strings.HasPrefix(node.Spec.ProviderID, "aws://") || !strings.HasSuffix(node.Spec.ProviderID, "/"+instanceID) {
-		return nil
+	if node.DeletionTimestamp != nil {
+		return "the Node is being deleted", nil
+	}
+	if instanceID == "" || !strings.HasPrefix(node.Spec.ProviderID, "aws://") || !strings.HasSuffix(node.Spec.ProviderID, "/"+instanceID) {
+		return fmt.Sprintf("the Node's provider ID %q is not instance %q", node.Spec.ProviderID, instanceID), nil
 	}
 
 	var cni rc.CNINode
 	if err := k.Get(ctx, key, &cni); err != nil {
-		return err
+		return "", err
 	}
-	if cni.DeletionTimestamp != nil || !metav1.IsControlledBy(&cni, &node) {
-		return nil
+	if cni.DeletionTimestamp != nil {
+		return "the CNINode is being deleted", nil
 	}
 	if cni.Spec.ManagedBy != "" && cni.Spec.ManagedBy != rc.ManagedByVPCResourceController {
-		return nil
-	}
-
-	if !canRequestTrunk && !lo.ContainsBy(cni.Spec.Features, func(f rc.Feature) bool {
-		return f.Name == rc.SecurityGroupsForPods
-	}) {
-		return nil
+		return fmt.Sprintf("the CNINode is managed by %s", cni.Spec.ManagedBy), nil
 	}
 
 	features := lo.Reject(cni.Spec.Features, func(f rc.Feature, _ int) bool {
@@ -61,7 +59,7 @@ func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, in
 	if customNetworking {
 		name, err := eniconfig.GetNodeSpecificENIConfigName(node)
 		if err != nil {
-			// An ENIConfig resolution error must not drop the SGP feature below; keep the current value.
+			// Keep the current value when the ENIConfig cannot be resolved.
 			features = append(features, lo.Filter(cni.Spec.Features, func(f rc.Feature, _ int) bool {
 				return f.Name == rc.CustomNetworking
 			})...)
@@ -69,12 +67,23 @@ func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, in
 			features = append(features, rc.Feature{Name: rc.CustomNetworking, Value: name})
 		}
 	}
-	features = append(features, rc.Feature{Name: rc.SecurityGroupsForPods})
+	skipped := ""
+	if canRequestTrunk || lo.ContainsBy(cni.Spec.Features, func(f rc.Feature) bool {
+		return f.Name == rc.SecurityGroupsForPods
+	}) {
+		features = append(features, rc.Feature{Name: rc.SecurityGroupsForPods})
+	} else {
+		skipped = "No slot available for a trunk ENI to be attached."
+	}
 	if lo.ElementsMatch(features, cni.Spec.Features) {
-		return nil
+		return skipped, nil
 	}
 
 	patch := client.MergeFromWithOptions(cni.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	cni.Spec.Features = features
-	return k.Patch(ctx, &cni, patch)
+	if err := k.Patch(ctx, &cni, patch); err != nil {
+		return "", err
+	}
+	log.Infof("Set the features of CNINode %s to %v", nodeName, features)
+	return skipped, nil
 }

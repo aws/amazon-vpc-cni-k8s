@@ -243,6 +243,8 @@ type IPAMContext struct {
 	lastDecreaseIPPool   time.Time
 	// lastCNINodeReconcileErrLog rate-limits the CNINode reconcile error log during API server outages.
 	lastCNINodeReconcileErrLog time.Time
+	// lastCNINodeSkip is the logged reason why Security Groups for Pods is not requested, empty if it is.
+	lastCNINodeSkip string
 	// reconcileCooldownCache keeps timestamps of the last time an IP address was unassigned from an ENI,
 	// so that we don't reconcile and add it back too quickly if IMDS lags behind reality.
 	reconcileCooldownCache    ReconcileCooldownCache
@@ -1623,13 +1625,27 @@ func (c *IPAMContext) tryReconcileCNINodeFeatures(ctx context.Context) {
 		canRequestTrunk = ds.GetTrunkENI() != "" || ds.GetENIs() < limit
 	}
 
-	err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking, canRequestTrunk)
-	if err != nil && !k8serror.IsNotFound(err) && !k8serror.IsConflict(err) {
+	// A stalled request must not hold up nodeInit or the pool manager loop.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	skipped, err := reconcileCNINodeFeatures(ctx, c.k8sClient, c.myNodeName, c.awsClient.GetInstanceID(), c.useCustomNetworking, canRequestTrunk)
+	if k8serror.IsNotFound(err) {
+		skipped, err = err.Error(), nil
+	}
+	switch {
+	case k8serror.IsConflict(err):
+		// The next tick retries.
+	case err != nil:
 		podENIErrInc("tryEnableSecurityGroupsForPods")
 		// Rate-limited: an API server outage would otherwise log this on every pool-manager tick.
 		if time.Since(c.lastCNINodeReconcileErrLog) >= time.Minute {
 			c.lastCNINodeReconcileErrLog = time.Now()
 			log.Errorf("Failed to reconcile CNINode features: %v", err)
+		}
+	case skipped != c.lastCNINodeSkip:
+		c.lastCNINodeSkip = skipped
+		if skipped != "" {
+			log.Warnf("Not requesting Security Groups for Pods: %s", skipped)
 		}
 	}
 }
