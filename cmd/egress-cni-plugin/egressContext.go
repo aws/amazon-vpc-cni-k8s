@@ -367,9 +367,7 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 			return _err
 		})
 		if nsErr != nil {
-			if _, statErr := os.Stat(ec.NsPath); !os.IsNotExist(statErr) {
-				return nsErr
-			}
+			ec.Log.Warnf("could not read egress addresses from netns %s, using SNAT comment lookup: %v", ec.NsPath, nsErr)
 		}
 	}
 

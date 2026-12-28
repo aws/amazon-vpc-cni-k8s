@@ -24,9 +24,11 @@ import (
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
+	cnins "github.com/containernetworking/plugins/pkg/ns"
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/vishvananda/netlink"
 
 	mock_ipamwrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/hostipamwrapper/mocks"
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
@@ -480,6 +482,87 @@ func TestCmdDelMissingNetnsCleansStateFromSNATComment(t *testing.T) {
 		Ns:            ns,
 		NsPath:        missingNetns,
 		Ipam:          ipam,
+		IPTablesIface: ipt,
+	}
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"}
+		}`),
+	}
+
+	assert.NoError(t, del(args, &ec))
+}
+
+func TestCmdDelStaleNetnsFileReleasesIPAM(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil).Times(1)
+
+	staleNetns := filepath.Join(t.TempDir(), "cni-stale")
+	assert.NoError(t, os.WriteFile(staleNetns, nil, 0o600))
+	_, nsErr := cnins.GetNS(staleNetns)
+	assert.Error(t, nsErr)
+	ns := mock_nswrapper.NewMockNS(ctrl)
+	ns.EXPECT().WithNetNSPath(staleNetns, gomock.Any()).Return(nsErr)
+
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil).AnyTimes()
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+
+	ec := egressContext{
+		Ns:            ns,
+		NsPath:        staleNetns,
+		Ipam:          ipam,
+		IPTablesIface: ipt,
+	}
+	args := &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"}
+		}`),
+	}
+
+	assert.NoError(t, del(args, &ec))
+}
+
+func TestCmdDelAddrListErrorReleasesIPAM(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil).Times(1)
+
+	netnsPath := filepath.Join(t.TempDir(), "cni-live")
+	assert.NoError(t, os.WriteFile(netnsPath, nil, 0o600))
+	ns := mock_nswrapper.NewMockNS(ctrl)
+	ns.EXPECT().WithNetNSPath(netnsPath, gomock.Any()).DoAndReturn(
+		func(_ string, f func(cnins.NetNS) error) error {
+			return f(nil)
+		})
+
+	link := mock_netlinkwrapper.NewMockNetLink(ctrl)
+	link.EXPECT().LinkByName(egressIPv4InterfaceName).Return(
+		&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: egressIPv4InterfaceName, Index: 2}}, nil)
+	link.EXPECT().AddrList(gomock.Any(), netlink.FAMILY_V4).Return(nil, errors.New("netlink receive: interrupted system call"))
+
+	ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+	ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, nil).AnyTimes()
+	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+
+	ec := egressContext{
+		Ns:            ns,
+		NsPath:        netnsPath,
+		Ipam:          ipam,
+		Link:          link,
 		IPTablesIface: ipt,
 	}
 	args := &skel.CmdArgs{
