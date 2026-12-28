@@ -24,11 +24,11 @@ const (
 	MultusContainerName  = "kube-multus"
 
 	// See https://gallery.ecr.aws/eks/aws-vpc-cni-test-helper
-	TestAgentImage = "networking-e2e-test-images/aws-vpc-cni-test-helper:20261105"
+	TestAgentImage = "networking-e2e-test-images/aws-vpc-cni-test-helper:20261217"
 	BusyBoxImage   = "networking-e2e-test-images/busybox:1.38.0"
-	NginxImage     = "networking-e2e-test-images/nginx:1.31.6"
+	NginxImage     = "networking-e2e-test-images/nginx:1.31.11-1"
 	NetCatImage    = "networking-e2e-test-images/netcat-openbsd:v1.0"
-	CurlImage      = "networking-e2e-test-images/curlimages/curl:8.22.0"
+	CurlImage      = "networking-e2e-test-images/curlimages/curl:8.24.0"
 
 	PollIntervalShort  = time.Second * 2
 	PollIntervalMedium = time.Second * 5
