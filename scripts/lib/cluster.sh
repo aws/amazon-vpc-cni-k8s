@@ -67,8 +67,6 @@ function up-test-cluster() {
     if [[ "$RUN_PERFORMANCE_TESTS" == true ]]; then
         echo "Deploying cluster autoscaler"
         kubectl create -f $DIR/test/config/cluster-autoscaler-autodiscover.yml
-        echo "Deploying metrics server"
-        kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
     fi
 }
 
