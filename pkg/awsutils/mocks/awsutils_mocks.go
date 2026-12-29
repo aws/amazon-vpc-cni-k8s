@@ -399,6 +399,21 @@ func (mr *MockAPIsMockRecorder) GetPrimaryENImac() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPrimaryENImac", reflect.TypeOf((*MockAPIs)(nil).GetPrimaryENImac))
 }
 
+// GetNonENIInterfaceMACs mocks base method.
+func (m *MockAPIs) GetNonENIInterfaceMACs() ([]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetNonENIInterfaceMACs")
+	ret0, _ := ret[0].([]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetNonENIInterfaceMACs indicates an expected call of GetNonENIInterfaceMACs.
+func (mr *MockAPIsMockRecorder) GetNonENIInterfaceMACs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetNonENIInterfaceMACs", reflect.TypeOf((*MockAPIs)(nil).GetNonENIInterfaceMACs))
+}
+
 // GetRegion mocks base method.
 func (m *MockAPIs) GetRegion() string {
 	m.ctrl.T.Helper()
