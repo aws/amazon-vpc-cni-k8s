@@ -173,10 +173,7 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		ec.NetConf.IfName = egressIPv4InterfaceName
 	}
 
-	cmdErr := ec.cmdDelEgress(ipv4)
-	if cmdErr != nil {
-		return cmdErr
-	}
+	ec.cmdDelEgress(ipv4)
 	if ipamErr := ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); ipamErr != nil {
 		ec.Log.Debugf("running IPAM plugin failed: %v", ipamErr)
 		return fmt.Errorf("running IPAM plugin failed: %v", ipamErr)

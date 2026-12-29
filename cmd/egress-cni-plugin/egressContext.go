@@ -316,8 +316,8 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 	return types.PrintResult(ec.Result, ec.NetConf.CNIVersion)
 }
 
-// cmdDelEgressV4 exec clear the setting to support IPv4 egress traffic in EKS IPv6 cluster
-func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
+// cmdDelEgress removes egress SNAT state on a best-effort basis; errors are logged so IPAM is always released.
+func (ec *egressContext) cmdDelEgress(ipv4 bool) {
 	var contIPAddrs []netlink.Addr
 
 	protocol := iptables.ProtocolIPv4
@@ -328,11 +328,12 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 	}
 
 	if ec.IPTablesIface == nil {
-		if ec.IPTablesIface, err = ec.IptCreator(protocol); err != nil {
-			ec.Log.Error("command iptables not found")
-			// without iptables ir ip6tables, chain/rules could not be removed
-			return err
+		ipt, err := ec.IptCreator(protocol)
+		if err != nil {
+			ec.Log.Warnf("iptables unavailable, skipping egress rule cleanup: %v", err)
+			return
 		}
+		ec.IPTablesIface = ipt
 	}
 
 	if gcErr := ec.gcStaleSNAT(ipv4); gcErr != nil {
@@ -382,11 +383,10 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 		}
 	}
 
-	var cleanupErr error
 	if len(ips) == 0 {
 		stateIPs, stateErr := ec.findEgressIPsForOwner(ipv4)
 		if stateErr != nil {
-			cleanupErr = fmt.Errorf("failed to find egress state for %s: %v", ec.SnatChain, stateErr)
+			ec.Log.Warnf("failed to find egress state for %s: %v", ec.SnatChain, stateErr)
 		} else {
 			for _, ip := range stateIPs {
 				ips[ip.String()] = ip
@@ -395,16 +395,13 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 	}
 
 	for _, ip := range ips {
-		if err = removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); err != nil {
-			ec.Log.Errorf("failed to remove stale SNAT jumps for %s: %v", ec.SnatChain, err)
-			cleanupErr = err
+		if err := removeJumpsToChain(ec.IPTablesIface, "nat", "POSTROUTING", ec.SnatChain); err != nil {
+			ec.Log.Warnf("failed to remove stale SNAT jumps for %s: %v", ec.SnatChain, err)
 		}
-		if err = snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); err != nil {
-			ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
-			cleanupErr = err
+		if err := snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); err != nil {
+			ec.Log.Warnf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
 		}
 	}
-	return cleanupErr
 }
 
 // cmdAddEgressV6 exec necessary settings to support IPv6 egress traffic in EKS IPv4 cluster

@@ -201,7 +201,7 @@ func TestCmdDelRemovesSourceFallback(t *testing.T) {
 		"-m", "comment", "--comment", "AWS CNI egress source fallback id=container-a veth=vethxxxx", "-j", "DROP").
 		Return(nil)
 
-	assert.NoError(t, ec.cmdDelEgress(true))
+	ec.cmdDelEgress(true)
 }
 
 func TestRemoveJumpsToChainPreservesQuotedComments(t *testing.T) {

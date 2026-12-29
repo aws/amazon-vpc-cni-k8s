@@ -369,7 +369,7 @@ func TestCmdDelContinuesWhenStaleSNATCleanupFails(t *testing.T) {
 	)
 	ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 
-	assert.NoError(t, ec.cmdDelEgress(true))
+	ec.cmdDelEgress(true)
 }
 
 func TestCleanupFailedAddReleasesWhenIPTablesUnavailable(t *testing.T) {
@@ -578,4 +578,82 @@ func TestCmdDelAddrListErrorReleasesIPAM(t *testing.T) {
 	}
 
 	assert.NoError(t, del(args, &ec))
+}
+
+func delArgsV4() *skel.CmdArgs {
+	return &skel.CmdArgs{
+		ContainerID: containerIDV4,
+		IfName:      "eth0",
+		StdinData: []byte(`{
+			"cniVersion":"1.0.0",
+			"name":"aws-cni",
+			"enabled":"true",
+			"nodeIP":"192.168.1.123",
+			"ipam":{"type":"host-local"}
+		}`),
+	}
+}
+
+func TestCmdDelReleasesIPAMWhenCleanupFails(t *testing.T) {
+	staleRule := `-A POSTROUTING -s 169.254.172.10/32 -j ` + snatChainV4 +
+		` -m comment --comment "name: \"aws-cni\" id: \"containerId-123\""`
+	snatComment := `name: "aws-cni" id: "containerId-123"`
+
+	tests := []struct {
+		name      string
+		setupIPT  func(ipt *mock_iptables.MockIPTablesIface)
+		noIPTable bool
+	}{
+		{
+			name: "snat.Del fails",
+			setupIPT: func(ipt *mock_iptables.MockIPTablesIface) {
+				ipt.EXPECT().List("nat", "POSTROUTING").Return([]string{staleRule}, nil).Times(2)
+				ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+				ipt.EXPECT().Delete("nat", "POSTROUTING",
+					"-s", "169.254.172.10/32", "-j", snatChainV4,
+					"-m", "comment", "--comment", snatComment,
+				).Return(nil)
+				ipt.EXPECT().Delete("nat", "POSTROUTING",
+					"-s", "169.254.172.10", "-j", snatChainV4, "-m", "comment", "--comment", snatComment,
+				).Return(nil)
+				ipt.EXPECT().ClearChain("nat", snatChainV4).Return(errors.New("xtables lock timeout"))
+			},
+		},
+		{
+			name: "nat List fails in comment lookup",
+			setupIPT: func(ipt *mock_iptables.MockIPTablesIface) {
+				ipt.EXPECT().List("nat", "POSTROUTING").Return(nil, errors.New("xtables lock timeout"))
+				ipt.EXPECT().List("raw", "PREROUTING").Return(nil, nil)
+			},
+		},
+		{
+			name:      "iptables cannot be created",
+			noIPTable: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+			ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil).Times(1)
+
+			missingNetns := filepath.Join(t.TempDir(), "missing-netns")
+			ns := mock_nswrapper.NewMockNS(ctrl)
+			ns.EXPECT().WithNetNSPath(missingNetns, gomock.Any()).Return(errors.New("netns not found")).AnyTimes()
+
+			ec := egressContext{Ns: ns, NsPath: missingNetns, Ipam: ipam}
+			if tc.noIPTable {
+				ec.IptCreator = func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+					return nil, errors.New("iptables unavailable")
+				}
+			} else {
+				ipt := mock_iptables.NewMockIPTablesIface(ctrl)
+				tc.setupIPT(ipt)
+				ec.IPTablesIface = ipt
+			}
+
+			assert.NoError(t, del(delArgsV4(), &ec))
+		})
+	}
 }
