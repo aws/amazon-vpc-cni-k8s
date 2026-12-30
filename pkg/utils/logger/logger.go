@@ -14,8 +14,13 @@
 // Package logger is the CNI Logger interface, using zap
 package logger
 
-// Log is global variable so that log functions can be directly accessed
-var log Logger
+import "sync"
+
+var (
+	// logInstance is the process-wide singleton logger.
+	logInstance Logger
+	logOnce     sync.Once
+)
 
 // Fields Type to pass when we want to call WithFields for structured logging
 type Fields map[string]interface{}
@@ -45,25 +50,26 @@ type Logger interface {
 	WithFields(keyValues Fields) Logger
 }
 
-// Get returns the current logger instance, building the default one on first
-// use if nothing has been configured yet.
+// Get returns the process-wide singleton logger, initializing it on first
+// use if nothing has been configured yet. Safe for concurrent use.
 //
-// Construction no longer emits a log line (see issue #3893): writing at build
+// Construction does not emit a log line (see issue #3893): writing at build
 // time made lumberjack create the log file eagerly, which fails on a read-only
 // root (Bottlerocket) when short-lived CNI plugin binaries inherit the ipamd
 // default log path. The first write must come from real log calls only.
 func Get() Logger {
-	if log == nil {
-		logConfig := LoadLogConfig()
-		log = New(logConfig)
-	}
-	return log
+	logOnce.Do(func() {
+		logInstance = New(LoadLogConfig())
+	})
+	return logInstance
 }
 
-// New logger initializes logger
+// New creates a logger with the given configuration and returns it.
+// It does not replace the singleton returned by Get; use Get for the shared
+// process logger. New is intended for short-lived processes (CNI plugins) that
+// need an independently configured logger.
 func New(inputLogConfig *Configuration) Logger {
-	log = inputLogConfig.newZapLogger()
-	return log
+	return inputLogConfig.newZapLogger()
 }
 
 // Returns a Logger proxy that resolves the underlying logger via Get() on

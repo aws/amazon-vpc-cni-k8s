@@ -16,6 +16,7 @@ package logger
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,12 +39,33 @@ func TestLoggerGetSameInstance(t *testing.T) {
 	assert.True(t, log1 == log2)
 }
 
-func TestLoggerNewAndGetSameInstance(t *testing.T) {
+func TestLoggerNewReturnsIndependentLogger(t *testing.T) {
 	logConfig := LoadLogConfig()
+	// New() creates an independent logger for the caller; it must not replace
+	// the singleton returned by Get().
 	log1 := New(logConfig)
 	log2 := Get()
 
-	assert.True(t, log1 == log2)
+	assert.NotNil(t, log1)
+	assert.NotNil(t, log2)
+	assert.False(t, log1 == log2, "New() must not replace the Get() singleton")
+}
+
+func TestGetConcurrentSafety(t *testing.T) {
+	const goroutines = 20
+	instances := make([]Logger, goroutines)
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			instances[idx] = Get()
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < goroutines; i++ {
+		assert.True(t, instances[0] == instances[i], "Get() must always return the same singleton")
+	}
 }
 
 func TestGetLogFileLocationReturnsDefaultPath(t *testing.T) {
@@ -124,9 +146,10 @@ func TestNewDoesNotWriteAtConstruction(t *testing.T) {
 // package-init time), deferring to whatever logger main() installs via New().
 func TestLazyDoesNotBuildUntilUsed(t *testing.T) {
 	// Reset package state so this test is independent of ordering.
-	log = nil
+	logInstance = nil
+	logOnce = sync.Once{}
 
 	_ = Lazy()
 
-	assert.Nil(t, log, "Lazy() must not construct the underlying logger before any log method is called")
+	assert.Nil(t, logInstance, "Lazy() must not construct the underlying logger before any log method is called")
 }
