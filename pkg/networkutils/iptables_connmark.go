@@ -15,6 +15,7 @@ package networkutils
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/iptableswrapper"
@@ -195,17 +196,20 @@ func (c *iptablesConnmark) buildRules(exemptCIDRs []string, ipt iptableswrapper.
 		rule: []string{"-m", "comment", "--comment", "AWS, CONNMARK", "-j", "CONNMARK", "--restore-mark", "--mask", fmt.Sprintf("%#x", c.mark)},
 	})
 
-	// Compute stale rules (handles removed CIDRs)
-	staleRules, err := computeStaleIptablesRules(ipt, "nat", connmarkChainName, rules, []string{connmarkChainName})
+	// Set mark rule
+	setMarkRule := iptablesRule{
+		name: "set connmark", shouldExist: true, table: "nat", chain: connmarkChainName,
+		rule: []string{"-m", "comment", "--comment", "AWS, CONNMARK", "-j", "CONNMARK", "--set-xmark", fmt.Sprintf("%#x/%#x", c.mark, c.mark)},
+	}
+
+	// Compute stale rules (handles removed CIDRs). The set mark rule must count as wanted here. If it is treated as
+	// stale, it is deleted and added back on every call, and connections opened in between are never marked.
+	staleRules, err := computeStaleIptablesRules(ipt, "nat", connmarkChainName, append(slices.Clone(rules), setMarkRule), []string{connmarkChainName})
 	if err != nil {
 		return nil, err
 	}
 	rules = append(rules, staleRules...)
-	// Set mark rule
-	rules = append(rules, iptablesRule{
-		name: "set connmark", shouldExist: true, table: "nat", chain: connmarkChainName,
-		rule: []string{"-m", "comment", "--comment", "AWS, CONNMARK", "-j", "CONNMARK", "--set-xmark", fmt.Sprintf("%#x/%#x", c.mark, c.mark)},
-	})
+	rules = append(rules, setMarkRule)
 
 	log.Debugf("iptableRules: %+v", rules)
 
