@@ -36,7 +36,7 @@ func TestEksInsightIsServedOnTheMetricsEndpoint(t *testing.T) {
 	// Built and registered exactly as ipamd does, so this proves the object the endpoint
 	// serves is the object a caller records into.
 	clk := &fakeClock{t: time.Date(2026, 11, 21, 9, 0, 0, 0, time.UTC)}
-	reg := eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, clk.now)
+	reg := eksinsight.NewRegistry(eksinsight.DefaultMaxSubnets, 125*time.Second, clk.now)
 	RegisterEksInsight(reg)
 	t.Cleanup(func() { prometheus.Unregister(reg) })
 

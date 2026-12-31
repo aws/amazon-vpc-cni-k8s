@@ -29,9 +29,12 @@ func apiError(code string) error {
 	return &smithy.GenericAPIError{Code: code, Message: "test"}
 }
 
+// testRefusalTTL is the TTL the registry derives from testRefusalGap.
+const testRefusalTTL = testRefusalGap + staleMargin
+
 func newTestRefusals() (*Refusals, *fakeClock) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	return NewRefusals(clk.now), clk
+	return NewRefusals(clk.now, testRefusalGap), clk
 }
 
 // Only an address or prefix shortage is a subnet's fault. Throttling and permission errors
@@ -76,7 +79,7 @@ func TestARefusalExpires(t *testing.T) {
 	clk.advance(2 * time.Minute)
 	assert.Equal(t, []string{subnetA}, r.Recent(0), "still current across ipamd's retry wait")
 
-	clk.advance(refusalTTL)
+	clk.advance(testRefusalTTL)
 	assert.Empty(t, r.Recent(0))
 }
 
@@ -138,24 +141,20 @@ func TestRefusalsExpire(t *testing.T) {
 	r.RefusedCardIf(apiError("InsufficientCidrBlocks"), 0, subnetB)
 	require.ElementsMatch(t, []string{subnetA, subnetB}, r.Recent(0))
 
-	clk.advance(refusalTTL + time.Second)
+	clk.advance(testRefusalTTL + time.Second)
 	assert.Empty(t, r.Recent(0))
 }
 
-// firstSeen marks when a subnet started refusing and is kept across refreshes, so a later
-// warning can read how long it has been refusing. A gap longer than the TTL starts it again.
-func TestFirstSeenSurvivesARefreshAndRestartsAfterAGap(t *testing.T) {
+// A later refusal refreshes the record, so a subnet that keeps refusing stays current.
+func TestARefusalIsRefreshedByTheNextOne(t *testing.T) {
 	r, clk := newTestRefusals()
 	r.RefusedCardIf(apiError("InsufficientCidrBlocks"), 0, subnetA)
-	start := clk.t
 
-	clk.advance(time.Minute)
+	clk.advance(testRefusalTTL - time.Second)
 	r.RefusedCardIf(apiError("InsufficientCidrBlocks"), 0, subnetA)
-	assert.Equal(t, start, r.perCard[cardSubnet{card: 0, subnet: subnetA}].firstSeen)
 
-	clk.advance(refusalTTL + time.Second)
-	r.RefusedCardIf(apiError("InsufficientCidrBlocks"), 0, subnetA)
-	assert.Equal(t, clk.t, r.perCard[cardSubnet{card: 0, subnet: subnetA}].firstSeen)
+	clk.advance(testRefusalTTL - time.Second)
+	assert.Equal(t, []string{subnetA}, r.Recent(0), "the second refusal moved it forward")
 }
 
 func TestConcurrentRefusalsDoNotRace(t *testing.T) {

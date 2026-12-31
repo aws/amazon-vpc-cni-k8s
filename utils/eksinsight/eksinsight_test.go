@@ -45,7 +45,7 @@ func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newTestRegistry() (*Registry, *fakeClock) {
 	clk := &fakeClock{t: time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)}
-	return NewRegistry(DefaultMaxSubnets, clk.now), clk
+	return NewRegistry(DefaultMaxSubnets, testRefusalGap, clk.now), clk
 }
 
 // record notes one failed pod ADD naming the given subnets.
@@ -339,8 +339,9 @@ func TestTheInvalidGaugeClearsWhenTheValuesStopArriving(t *testing.T) {
 	series(r)
 	require.Equal(t, 1.0, dropped(t, r, dropReasonInvalidSubnet))
 
-	// Nothing names it again, so it ages out on the same window the subnets use.
-	clk.advance(window + time.Second)
+	// Nothing names it again, so it ages out on the invalid gauge's own window. 151s is just
+	// past it, as a literal, so the assertion does not move with the constant.
+	clk.advance(151 * time.Second)
 	series(r)
 	assert.Equal(t, 0.0, dropped(t, r, dropReasonInvalidSubnet))
 }

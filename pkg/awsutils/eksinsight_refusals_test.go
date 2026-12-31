@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	mock_ec2wrapper "github.com/aws/amazon-vpc-cni-k8s/pkg/ec2wrapper/mocks"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -44,7 +45,7 @@ func noAddresses() error {
 // production.
 func freshRefusals(t *testing.T) *eksinsight.Refusals {
 	t.Helper()
-	return eksinsight.NewRefusals(nil)
+	return eksinsight.NewRefusals(nil, 125*time.Second)
 }
 
 // cniTagged is a subnet the CNI is allowed to create ENIs in.
