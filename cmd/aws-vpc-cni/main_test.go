@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/containernetworking/cni/libcni"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -108,21 +109,84 @@ func TestGenerateJSONChainedPluginKeepsConflist(t *testing.T) {
 	}
 }
 
-// Validate that a plugin is not chained to a conflist that has no plugins list, a plugin that is neither an object nor null, or data after the JSON object
-func TestGenerateJSONChainedPluginInvalidConflist(t *testing.T) {
+// Validate that the top-level fields of NetConfList are read in any case, and that all other keys are not changed
+func TestGenerateJSONChainedPluginTopLevelKeyCase(t *testing.T) {
+	t.Setenv(envEnBandwidthPlugin, "true")
+	t.Setenv(envDisablePodV6, "false")
+	conflist := t.TempDir() + "/custom.conflist"
+	require.NoError(t, os.WriteFile(conflist, []byte(`{
+  "CNIVersion": "0.4.0",
+  "Name": "aws-cni",
+  "disablecheck": true,
+  "vendorData": "a",
+  "VendorData": "b",
+  "PLuGiNs": [{"type": "aws-cni", "vendorData": "c", "VendorData": "d", "Plugins": "e"}]
+}`), 0644))
+
+	out := t.TempDir() + "/10-aws.conflist"
+	require.NoError(t, generateJSON(conflist, out, getPrimaryIPMock))
+	got, err := os.ReadFile(out)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+  "cniVersion": "0.4.0",
+  "name": "aws-cni",
+  "disableCheck": true,
+  "vendorData": "a",
+  "VendorData": "b",
+  "plugins": [
+    {"type": "aws-cni", "vendorData": "c", "VendorData": "d", "Plugins": "e"},
+    {"type": "bandwidth", "capabilities": {"bandwidth": true}}
+  ]
+}`, string(got))
+}
+
+// Validate that a plugin is chained to a conflist without a plugins list, because libcni also loads the plugins from the directory with the name of the network
+func TestGenerateJSONChainedPluginWithPluginDirectory(t *testing.T) {
 	t.Setenv(envEnBandwidthPlugin, "true")
 	t.Setenv(envDisablePodV6, "false")
 	for name, content := range map[string]string{
-		"no plugins":      `{"name": "aws-cni"}`,
-		"plugins object":  `{"name": "aws-cni", "plugins": {}}`,
-		"plugin number":   `{"name": "aws-cni", "plugins": [{"type": "aws-cni"}, 42]}`,
-		"null":            `null`,
-		"data after JSON": `{"name": "aws-cni", "plugins": []} {}`,
+		"no plugins":   `{"cniVersion": "0.4.0", "name": "aws-cni"}`,
+		"null plugins": `{"cniVersion": "0.4.0", "name": "aws-cni", "plugins": null}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			conflist := t.TempDir() + "/custom.conflist"
 			require.NoError(t, os.WriteFile(conflist, []byte(content), 0644))
-			assert.Error(t, generateJSON(conflist, devNull, getPrimaryIPMock))
+			confDir := t.TempDir()
+			require.NoError(t, os.Mkdir(confDir+"/aws-cni", 0755))
+			require.NoError(t, os.WriteFile(confDir+"/aws-cni/10-aws-cni.conf", []byte(`{"type": "aws-cni"}`), 0644))
+
+			require.NoError(t, generateJSON(conflist, confDir+"/10-aws.conflist", getPrimaryIPMock))
+			list, err := libcni.NetworkConfFromFile(confDir + "/10-aws.conflist")
+			require.NoError(t, err)
+			var types []string
+			for _, plugin := range list.Plugins {
+				types = append(types, plugin.Network.Type)
+			}
+			assert.Equal(t, []string{"bandwidth", "aws-cni"}, types)
+		})
+	}
+}
+
+// Validate that a conflist that libcni cannot load, or that has data after the JSON object, is an error before the output file is replaced
+func TestGenerateJSONChainedPluginInvalidConflist(t *testing.T) {
+	t.Setenv(envEnBandwidthPlugin, "true")
+	t.Setenv(envDisablePodV6, "false")
+	for name, content := range map[string]string{
+		"plugins object":    `{"name": "aws-cni", "plugins": {}}`,
+		"plugin number":     `{"name": "aws-cni", "plugins": [{"type": "aws-cni"}, 42]}`,
+		"string capability": `{"name": "aws-cni", "plugins": [{"type": "portmap", "capabilities": {"portMappings": "true"}}]}`,
+		"null":              `null`,
+		"data after JSON":   `{"name": "aws-cni", "plugins": []} {}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conflist := t.TempDir() + "/custom.conflist"
+			require.NoError(t, os.WriteFile(conflist, []byte(content), 0644))
+			out := t.TempDir() + "/10-aws.conflist"
+			require.NoError(t, os.WriteFile(out, []byte("previous"), 0644))
+			assert.Error(t, generateJSON(conflist, out, getPrimaryIPMock))
+			got, err := os.ReadFile(out)
+			require.NoError(t, err)
+			assert.Equal(t, "previous", string(got))
 		})
 	}
 }
