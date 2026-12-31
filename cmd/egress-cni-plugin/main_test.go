@@ -14,10 +14,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	_ns "github.com/containernetworking/plugins/pkg/ns"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 
@@ -283,4 +287,136 @@ func TestCmdDelV6(t *testing.T) {
 		fmt.Sprintf("clear chain nat %s", snatChainV6),
 		fmt.Sprintf("del chain nat %s", snatChainV6)}
 	assert.EqualValues(t, expectIptablesDel, actualIptablesDel)
+}
+
+const prevResult = `{"cniVersion":"1.0.0","interfaces":[{"name":"eth0"}],"ips":[],"dns":{}}`
+
+// egressStdin returns the plugin config for a pod with the given node IP, runtimeConfig and prevResult
+func egressStdin(nodeIP, runtimeConfig, prevResult string) []byte {
+	return []byte(fmt.Sprintf(`{
+		"cniVersion":"1.0.0",
+		"mtu":"9001",
+		"name":"aws-cni",
+		"enabled":"true",
+		"nodeIP":"%s",
+		"ipam":{"type":"host-local"},
+		"pluginLogFile":"egress-plugin.log",
+		"pluginLogLevel":"DEBUG",
+		"runtimeConfig":%s,
+		"prevResult":%s,
+		"type":"egress-cni"
+	}`, nodeIP, runtimeConfig, prevResult))
+}
+
+func TestCmdAddV4EgressPodAnnotation(t *testing.T) {
+	const nodeIPv4, nodeIPv6 = "192.168.1.123", "2600::"
+	annotation := func(value string) string {
+		return fmt.Sprintf(`{"io.kubernetes.cri.pod-annotations":{"k8s.amazonaws.com/enableV4Egress":"%s"}}`, value)
+	}
+
+	tests := []struct {
+		name          string
+		nodeIP        string
+		runtimeConfig string
+		wantEgress    bool
+	}{
+		{"false skips IPv4 egress", nodeIPv4, annotation("false"), false},
+		{"False skips IPv4 egress", nodeIPv4, annotation("False"), false},
+		{"true keeps IPv4 egress", nodeIPv4, annotation("true"), true},
+		{"invalid value keeps IPv4 egress", nodeIPv4, annotation("disabled"), true},
+		{"empty value keeps IPv4 egress", nodeIPv4, annotation(""), true},
+		{"other annotations keep IPv4 egress", nodeIPv4, `{"io.kubernetes.cri.pod-annotations":{"foo":"false"}}`, true},
+		{"null annotations keep IPv4 egress", nodeIPv4, `{"io.kubernetes.cri.pod-annotations":null}`, true},
+		{"no runtimeConfig keeps IPv4 egress", nodeIPv4, `null`, true},
+		{"false does not affect IPv6 egress", nodeIPv6, annotation("false"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+			ec := egressContext{Ipam: ipam}
+			// IPAM is the first step of setting up egress; failing it ends ADD there.
+			errIPAM := errors.New("ipam called")
+			if tt.wantEgress {
+				ipam.EXPECT().ExecAdd("host-local", gomock.Any()).Return(nil, errIPAM)
+				ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+			}
+
+			err := add(&skel.CmdArgs{ContainerID: containerIDV4, IfName: "eth0", StdinData: egressStdin(tt.nodeIP, tt.runtimeConfig, prevResult)}, &ec)
+			fmt.Println()
+
+			if tt.wantEgress {
+				assert.ErrorContains(t, err, errIPAM.Error())
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// DEL does not look at the annotation: it succeeds for a pod that was created without IPv4 egress.
+func TestCmdDelV4EgressPodAnnotation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ns := mock_nswrapper.NewMockNS(ctrl)
+	ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+	link := mock_netlinkwrapper.NewMockNetLink(ctrl)
+	ec := egressContext{Ipam: ipam, Ns: ns, NsPath: "/var/run/netns/cni-xxxx", Link: link, IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl)}
+	ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil)
+	ns.EXPECT().WithNetNSPath(ec.NsPath, gomock.Any()).DoAndReturn(
+		func(_ string, f func(_ns.NetNS) error) error { return f(nil) })
+	link.EXPECT().LinkByName(egressIPv4InterfaceName).Return(nil, errors.New("Link not found"))
+
+	assert.NoError(t, del(&skel.CmdArgs{ContainerID: containerIDV4, IfName: "eth0", StdinData: egressStdin("192.168.1.123",
+		`{"io.kubernetes.cri.pod-annotations":{"k8s.amazonaws.com/enableV4Egress":"false"}}`, prevResult)}, &ec))
+}
+
+// The config is logged on every ADD and DEL, but pod annotations can hold data that does not belong in the log.
+func TestPodAnnotationsAreNotLogged(t *testing.T) {
+	tests := []struct {
+		name    string
+		enabled string
+		value   string
+		wantLog string
+	}{
+		{"opted out", "true", "false", "pod opted out of IPv4 egress"},
+		{"invalid value", "true", "invalid-value", "ignoring pod annotation k8s.amazonaws.com/enableV4Egress"},
+		{"egress disabled", "false", "invalid-value", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ipam := mock_ipamwrapper.NewMockHostIpam(ctrl)
+			// Reached by ADD with an invalid value, and by DEL unless egress is disabled
+			ipam.EXPECT().ExecAdd("host-local", gomock.Any()).Return(nil, errors.New("ipam called")).AnyTimes()
+			ipam.EXPECT().ExecDel("host-local", gomock.Any()).Return(nil).AnyTimes()
+			ec := egressContext{Ipam: ipam, IPTablesIface: mock_iptables.NewMockIPTablesIface(ctrl)}
+
+			logFile := t.TempDir() + "/egress.log"
+			stdin := string(egressStdin("192.168.1.123", fmt.Sprintf(
+				`{"io.kubernetes.cri.pod-annotations":{"k8s.amazonaws.com/enableV4Egress":"%s","other-key":"other-value"}}`, tt.value),
+				prevResult))
+			stdin = strings.Replace(stdin, "egress-plugin.log", logFile, 1)
+			stdin = strings.Replace(stdin, `"enabled":"true"`, `"enabled":"`+tt.enabled+`"`, 1)
+			args := &skel.CmdArgs{ContainerID: containerIDV4, IfName: "eth0", StdinData: []byte(stdin)}
+
+			for _, cmd := range []struct {
+				wantLog []string
+				run     func(*skel.CmdArgs, *egressContext) error
+			}{{[]string{"Received an Add request", tt.wantLog}, add}, {[]string{"Received a Del request"}, del}} {
+				assert.NoError(t, os.RemoveAll(logFile))
+				_ = cmd.run(args, &ec)
+				fmt.Println()
+
+				raw, err := os.ReadFile(logFile)
+				assert.NoError(t, err)
+				log := string(raw)
+				for _, want := range cmd.wantLog {
+					assert.Contains(t, log, want)
+				}
+				assert.NotContains(t, log, "other-key")
+				assert.NotContains(t, log, "other-value")
+				assert.NotContains(t, log, "invalid-value")
+			}
+		})
+	}
 }

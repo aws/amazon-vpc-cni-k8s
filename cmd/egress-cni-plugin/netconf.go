@@ -30,6 +30,9 @@ const (
 
 	// egressIPv6InterfaceName interface name used in container ns for IPv6 egress traffic
 	egressIPv6InterfaceName = "v6if0"
+
+	// v4EgressPodAnnotation set to "false" on a pod skips its IPv4 egress setup in an IPv6 cluster
+	v4EgressPodAnnotation = "k8s.amazonaws.com/enableV4Egress"
 )
 
 // NetConf is our CNI config structure
@@ -51,6 +54,18 @@ type NetConf struct {
 
 	PluginLogFile  string `json:"pluginLogFile"`
 	PluginLogLevel string `json:"pluginLogLevel"`
+
+	RuntimeConfig RuntimeConfig `json:"runtimeConfig"`
+}
+
+// RuntimeConfig holds the capability arguments passed by the container runtime
+type RuntimeConfig struct {
+	PodAnnotations map[string]string `json:"io.kubernetes.cri.pod-annotations"`
+}
+
+// String keeps the pod annotations out of the log when NetConf is printed
+func (RuntimeConfig) String() string {
+	return "<omitted>"
 }
 
 // LoadConf load stdin and parse to NetConf type, a new log instance is created based on conf settings

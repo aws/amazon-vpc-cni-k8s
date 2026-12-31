@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/containernetworking/cni/pkg/types"
@@ -100,6 +101,23 @@ func NewEgressDelContext(nsPath string) egressContext {
 			return iptableswrapper.NewIPTables(protocol)
 		},
 	}
+}
+
+// podOptedOutOfV4Egress returns true if the pod annotation turns off IPv4 egress. An invalid value is ignored.
+func (ec *egressContext) podOptedOutOfV4Egress() bool {
+	value, ok := ec.NetConf.RuntimeConfig.PodAnnotations[v4EgressPodAnnotation]
+	if !ok || ec.NetConf.NodeIP.To4() == nil {
+		return false
+	}
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		ec.Log.Warnf("ignoring pod annotation %s: the value must be a boolean (\"true\" or \"false\")", v4EgressPodAnnotation)
+		return false
+	}
+	if !enabled {
+		ec.Log.Debugf("pod opted out of IPv4 egress with annotation %s", v4EgressPodAnnotation)
+	}
+	return !enabled
 }
 
 func (ec *egressContext) setupContainerVethV4() (*current.Interface, *current.Interface, error) {

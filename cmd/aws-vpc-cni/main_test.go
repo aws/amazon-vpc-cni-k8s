@@ -201,3 +201,29 @@ func TestGenerateJSONEscapesEnvValues(t *testing.T) {
 		})
 	}
 }
+
+// Validate that the plugins reading pod annotations request them from the container runtime
+func TestGenerateJSONPodAnnotationsCapability(t *testing.T) {
+	for _, bandwidth := range []string{"false", "true"} {
+		t.Run("bandwidth plugin "+bandwidth, func(t *testing.T) {
+			t.Setenv(envEnBandwidthPlugin, bandwidth)
+			t.Setenv(envDisablePodV6, "false")
+			t.Setenv(envEnIPv6, "true")
+			out := t.TempDir() + "/10-aws.conflist"
+			require.NoError(t, generateJSON(awsConflist, out, getPrimaryIPMock))
+
+			raw, err := os.ReadFile(out)
+			require.NoError(t, err)
+			var conf NetConfList
+			require.NoError(t, json.Unmarshal(raw, &conf))
+
+			var requested []string
+			for _, plugin := range conf.Plugins {
+				if plugin.Capabilities["io.kubernetes.cri.pod-annotations"] {
+					requested = append(requested, plugin.Type)
+				}
+			}
+			assert.Equal(t, []string{"aws-cni", "egress-cni"}, requested)
+		})
+	}
+}
