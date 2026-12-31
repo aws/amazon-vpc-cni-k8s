@@ -33,6 +33,7 @@ import (
 	"github.com/containernetworking/cni/pkg/types"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -2151,4 +2152,38 @@ func TestCmdDelErrLoadNetConf(t *testing.T) {
 			assert.Contains(t, err.Error(), "del cmd: error loading config from args")
 		})
 	}
+}
+
+// The pod UID from CNI_ARGS is sent to ipamd on ADD, as it already is on DEL.
+func TestCmdAddSendsPodUID(t *testing.T) {
+	ctrl, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork := setup(t)
+	defer ctrl.Finish()
+	stdinData, _ := json.Marshal(netConf)
+	cmdArgs := &skel.CmdArgs{ContainerID: containerID, Netns: netNS, IfName: ifName, StdinData: stdinData}
+	mocksTypes.EXPECT().LoadArgs(gomock.Any(), gomock.Any()).DoAndReturn(func(_ string, a interface{}) error {
+		k := a.(*K8sArgs)
+		k.K8S_POD_NAME, k.K8S_POD_NAMESPACE, k.K8S_POD_UID = "web-0", "shop", "16ac576e-b474-4b11-bdd4-8ba6ef468b5e"
+		return nil
+	})
+	conn, _ := grpc.Dial("unix://"+ipamdSocketPath, grpc.WithInsecure())
+	mocksGRPC.EXPECT().Dial(gomock.Any(), gomock.Any()).Return(conn, nil)
+	mockC := mock_rpc.NewMockCNIBackendClient(ctrl)
+	mocksRPC.EXPECT().NewCNIBackendClient(conn).Return(mockC)
+	npConn, _ := grpc.Dial("unix://"+npaSocketPath, grpc.WithInsecure())
+	mocksGRPC.EXPECT().DialContext(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(npConn, nil).Times(1)
+	mockNP := mock_rpc.NewMockNPBackendClient(ctrl)
+	mocksRPC.EXPECT().NewNPBackendClient(npConn).Return(mockNP).Times(1)
+	mockNP.EXPECT().EnforceNpToPod(gomock.Any(), gomock.Any()).Return(&rpc.EnforceNpReply{Success: true}, nil).Times(1)
+	addrs := []*rpc.IPAllocationMetadata{{IPv4Addr: ipAddr, DeviceNumber: devNum, RouteTableId: devNum + 1}}
+	var sent *rpc.AddNetworkRequest
+	mockC.EXPECT().AddNetwork(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, in *rpc.AddNetworkRequest, _ ...grpc.CallOption) (*rpc.AddNetworkReply, error) {
+		sent = in
+		return &rpc.AddNetworkReply{Success: true, IPAllocationMetadata: addrs, NetworkPolicyMode: "none"}, nil
+	})
+	mocksNetwork.EXPECT().SetupPodNetwork(gomock.Any(), cmdArgs.Netns, gomock.Any(), gomock.Any()).Return(nil)
+	mocksTypes.EXPECT().PrintResult(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	require.NoError(t, add(cmdArgs, mocksTypes, mocksGRPC, mocksRPC, mocksNetwork))
+	require.NotNil(t, sent)
+	assert.Equal(t, "16ac576e-b474-4b11-bdd4-8ba6ef468b5e", sent.K8S_POD_UID)
 }
