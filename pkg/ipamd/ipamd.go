@@ -66,6 +66,14 @@ const (
 	nodeIPPoolReconcileInterval = 60 * time.Second
 	decreaseIPPoolInterval      = 30 * time.Second
 
+	// demandWindowTicks is the number of consecutive pool-manager ticks over which
+	// the data store's assigned-address count must fail to rise before ipamd will
+	// give capacity back. updateIPPoolIfRequired runs once per
+	// ipPoolMonitorInterval, so the window is demandWindowTicks * 5s of flat
+	// demand. It is counted in ticks and evaluated by comparing two integers; the
+	// guard reads no clock.
+	demandWindowTicks = 24
+
 	// ipReconcileCooldown is the amount of time that an IP address must wait until it can be added to the data store
 	// during reconciliation after being discovered on the EC2 instance metadata.
 	ipReconcileCooldown = 60 * time.Second
@@ -242,6 +250,11 @@ type IPAMContext struct {
 	primaryIP            map[string]string // primaryIP is a map from ENI ID to primary IP of that ENI
 	lastNodeIPPoolAction time.Time
 	lastDecreaseIPPool   time.Time
+	// assignedTrend holds up to demandWindowTicks readings of the data store's
+	// assigned-address count, per network card, most recent last. It is working
+	// set only and is never persisted, so an ipamd restart loses the window and
+	// the guard then refuses removal until it refills.
+	assignedTrend map[int][]int
 	// reconcileCooldownCache keeps timestamps of the last time an IP address was unassigned from an ENI,
 	// so that we don't reconcile and add it back too quickly if IMDS lags behind reality.
 	reconcileCooldownCache    ReconcileCooldownCache
@@ -893,14 +906,23 @@ func (c *IPAMContext) updateIPPoolIfRequired(ctx context.Context) {
 	for networkCard, decisions := range c.isDatastorePoolTooLow() {
 		// Each iteration, log the current datastore IP stats
 		log.Debugf("IP stats for Network Card %d - total IPs: %d, assigned IPs: %d, cooldown IPs: %d", networkCard, decisions.Stats.TotalIPs, decisions.Stats.AssignedIPs, decisions.Stats.CooldownIPs)
+		rising := c.demandRising(networkCard, decisions.Stats.AssignedIPs)
 		if decisions.IsLow {
 			c.increaseDatastorePool(ctx, networkCard)
 		} else if c.isDatastorePoolTooHigh(decisions.Stats, networkCard) && !c.shouldSkipDataStorePoolDecrease() {
-			isScaleDownExecuted = true
-			c.decreaseDatastorePool(ctx, networkCard)
+			if rising {
+				log.Debugf("Pool is too high on network card %d but assigned addresses rose inside the last %d ticks, not unassigning", networkCard, demandWindowTicks)
+			} else {
+				isScaleDownExecuted = true
+				c.decreaseDatastorePool(ctx, networkCard)
+			}
 		}
 		if c.shouldRemoveExtraENIs(decisions.Stats, networkCard) {
-			c.tryFreeENI(ctx, networkCard)
+			if rising {
+				log.Debugf("Extra ENIs are removable on network card %d but assigned addresses rose inside the last %d ticks, not detaching", networkCard, demandWindowTicks)
+			} else {
+				c.tryFreeENI(ctx, networkCard)
+			}
 		}
 	}
 
@@ -910,6 +932,44 @@ func (c *IPAMContext) updateIPPoolIfRequired(ctx context.Context) {
 		c.lastDecreaseIPPool = now
 		c.lastNodeIPPoolAction = now
 	}
+}
+
+// demandRising records the current assigned-address count for a network card and
+// reports whether that count has risen at any adjacent transition inside the
+// retained window.
+//
+// A node that is still filling raises its own assigned count, so a filling node
+// is self-evident from its own trend and needs no configured grace period. A
+// node whose count has been flat or falling across the whole window is idle, and
+// idle is the only state in which handing capacity back costs nothing.
+//
+// An incomplete window counts as rising. That covers the ticks after start-up
+// and after a restart, which is the state the guard exists to protect.
+func (c *IPAMContext) demandRising(networkCard int, assigned int) bool {
+	if c.assignedTrend == nil {
+		c.assignedTrend = make(map[int][]int)
+	}
+	h := c.assignedTrend[networkCard]
+	if len(h) == demandWindowTicks {
+		copy(h, h[1:])
+		h[len(h)-1] = assigned
+	} else {
+		h = append(h, assigned)
+	}
+	c.assignedTrend[networkCard] = h
+
+	if len(h) < demandWindowTicks {
+		log.Debugf("Demand window for network card %d holds %d of %d readings, holding capacity", networkCard, len(h), demandWindowTicks)
+		return true
+	}
+	for i := 1; i < len(h); i++ {
+		if h[i] > h[i-1] {
+			log.Debugf("Assigned addresses rose %d to %d inside the last %d ticks on network card %d, holding capacity", h[i-1], h[i], demandWindowTicks, networkCard)
+			return true
+		}
+	}
+	log.Debugf("Assigned addresses did not rise across %d ticks on network card %d, release permitted", demandWindowTicks, networkCard)
+	return false
 }
 
 func (c *IPAMContext) shouldSkipDataStorePoolDecrease() bool {
