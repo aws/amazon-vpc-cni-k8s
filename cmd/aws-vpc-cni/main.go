@@ -42,6 +42,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -181,12 +182,22 @@ type Range struct {
 	Gateway    net.IP      `json:"gateway,omitempty"`
 }
 
-// Wait for IPAMD health check to pass. Note that if IPAMD fails to start, wait happens indefinitely until liveness probe kills pod
-func waitForIPAM() bool {
+// Wait for IPAMD health check to pass. Returns false if IPAMD exits (signalled by exited) before becoming healthy.
+func waitForIPAM(exited <-chan struct{}) bool {
 	for {
+		select {
+		case <-exited:
+			return false
+		default:
+		}
 		cmd := exec.Command("./grpc-health-probe", "-addr", "unix:///var/run/aws-node/ipamd.sock")
 		if err := cmd.Run(); err == nil {
 			return true
+		}
+		select {
+		case <-exited:
+			return false
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -456,9 +467,16 @@ func _main() int {
 		return 1
 	}
 
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		done <- ipamdDaemon.Wait()
+		close(exited)
+	}()
+
 	log.Infof("Checking for IPAM connectivity... ")
-	if !waitForIPAM() {
-		log.Errorf("Timed out waiting for IPAM daemon to start")
+	if !waitForIPAM(exited) {
+		log.Errorf("IPAM daemon exited before becoming ready: %v", <-done)
 		return 1
 	}
 
@@ -477,7 +495,7 @@ func _main() int {
 	}
 	log.Infof("Successfully copied CNI plugin binary and config file.")
 
-	err = ipamdDaemon.Wait()
+	err = <-done
 	if err != nil {
 		log.WithError(err).Errorf("Failed to wait for IPAM daemon to complete")
 		return 1
