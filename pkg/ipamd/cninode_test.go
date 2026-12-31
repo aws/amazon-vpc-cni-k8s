@@ -122,6 +122,35 @@ func TestReconcileCNINodeFeaturesWithPreviousOwner(t *testing.T) {
 		cni.Spec.Features)
 }
 
+// The node can lose its ENIConfig label or annotation for a while, and new branch ENIs must not move to the node's subnet
+// then.
+func TestReconcileCNINodeFeaturesWithoutENIConfigSelector(t *testing.T) {
+	ctx := t.Context()
+	const label = "vpc.amazonaws.com/externalEniConfig"
+	sgp := rc.Feature{Name: rc.SecurityGroupsForPods}
+	custom := func(name string) rc.Feature { return rc.Feature{Name: rc.CustomNetworking, Value: name} }
+	node, cni := featureObjects()
+	cni.OwnerReferences[0].UID = "node-a" // a controller without node name reuse support leaves the previous owner
+	k := featureClient(t, node, cni).Build()
+	expect := func(customNetworking bool, want ...rc.Feature) {
+		t.Helper()
+		_, err := reconcileCNINodeFeatures(ctx, k, node.Name, "i-b", customNetworking, true)
+		require.NoError(t, err)
+		require.NoError(t, k.Get(ctx, client.ObjectKeyFromObject(node), cni))
+		require.ElementsMatch(t, want, cni.Spec.Features)
+	}
+	expect(true, sgp, custom("config-b"))
+	node.Labels = nil
+	require.NoError(t, k.Update(ctx, node))
+	expect(true, sgp, custom("config-b"))
+	node.Labels = map[string]string{label: "config-c"}
+	require.NoError(t, k.Update(ctx, node))
+	expect(true, sgp, custom("config-c"))
+	node.Labels = nil
+	require.NoError(t, k.Update(ctx, node))
+	expect(false, sgp)
+}
+
 // Only SecurityGroupsForPods needs a free slot for the trunk ENI.
 func TestReconcileCNINodeFeaturesWithoutTrunkSlot(t *testing.T) {
 	other := rc.Feature{Name: "Other"}

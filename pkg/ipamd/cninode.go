@@ -58,13 +58,13 @@ func reconcileCNINodeFeatures(ctx context.Context, k client.Client, nodeName, in
 	})
 	if customNetworking {
 		name, err := eniconfig.GetNodeSpecificENIConfigName(node)
-		if err != nil {
-			// Keep the current value when the ENIConfig cannot be resolved.
+		if err == nil && name != "" && name != eniconfig.EniConfigDefault {
+			features = append(features, rc.Feature{Name: rc.CustomNetworking, Value: name})
+		} else {
+			// Keep the published ENIConfig while the node's label or annotation for it is missing.
 			features = append(features, lo.Filter(cni.Spec.Features, func(f rc.Feature, _ int) bool {
 				return f.Name == rc.CustomNetworking
 			})...)
-		} else if name != "" && name != eniconfig.EniConfigDefault {
-			features = append(features, rc.Feature{Name: rc.CustomNetworking, Value: name})
 		}
 	}
 	skipped := ""
