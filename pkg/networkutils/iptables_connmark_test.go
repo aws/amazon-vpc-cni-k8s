@@ -150,6 +150,31 @@ func TestIptablesConnmarkSetup_StaleRulesRemoved(t *testing.T) {
 	assert.True(t, exists)
 }
 
+// TestIptablesConnmarkSetup_KeepsSetMarkRule verifies that a repeated Setup leaves the set mark rule in place, as
+// connections opened while it is missing are never marked.
+func TestIptablesConnmarkSetup_KeepsSetMarkRule(t *testing.T) {
+	mockIpt := &deleteRecorder{MockIptables: mock_iptables.NewMockIptables()}
+	connmark := &iptablesConnmark{
+		vethPrefix: "eni",
+		mark:       0x80,
+		newIptables: func(protocol iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+			return mockIpt, nil
+		},
+	}
+	assert.NoError(t, connmark.Setup([]string{"10.0.0.0/8", "172.16.0.0/12"}))
+	assert.NoError(t, connmark.Setup([]string{"10.0.0.0/8", "192.168.0.0/16"}))
+
+	setMarkRule := []string{"-m", "comment", "--comment", "AWS, CONNMARK", "-j", "CONNMARK", "--set-xmark", "0x80/0x80"}
+	assert.NotContains(t, mockIpt.deleted, setMarkRule)
+	// The CIDR rules must stay ahead of the set mark rule
+	assert.Equal(t, [][]string{
+		{"-N", connmarkChainName},
+		{"-d", "192.168.0.0/16", "-m", "comment", "--comment", "AWS CONNMARK CHAIN", "-j", "RETURN"},
+		{"-d", "10.0.0.0/8", "-m", "comment", "--comment", "AWS CONNMARK CHAIN", "-j", "RETURN"},
+		setMarkRule,
+	}, mockIpt.DataplaneState["nat"][connmarkChainName])
+}
+
 func TestIptablesConnmarkSetup_LegacyRuleDeleted(t *testing.T) {
 	mockIpt := mock_iptables.NewMockIptables()
 

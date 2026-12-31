@@ -58,6 +58,22 @@ function get_aws_node_mem_max() {
     AWS_NODE_MEM_RESULT=${AWS_NODE_MEM_RESULT:0:-2}
 }
 
+function wait_for_metrics_api() {
+    echo "Waiting for the metrics API to report aws-node metrics"
+    local deadline=$((SECONDS + 300))
+    while [[ $SECONDS -lt $deadline ]]; do
+        if [[ -n $($KUBECTL_PATH top pods -n kube-system -l k8s-app=aws-node --no-headers --request-timeout=20s 2>/dev/null) ]]; then
+            return 0
+        fi
+        sleep 10
+    done
+    echo "Metrics API did not report aws-node metrics within 5 minutes"
+    $KUBECTL_PATH top pods -n kube-system -l k8s-app=aws-node --request-timeout=20s || true
+    $KUBECTL_PATH get apiservice v1beta1.metrics.k8s.io --request-timeout=20s || true
+    $KUBECTL_PATH get deployment metrics-server -n kube-system -o wide --request-timeout=20s || true
+    return 1
+}
+
 function find_performance_duration_average() {
     aws s3 cp ${BUCKET}${1} performance_test${2}.csv
     SCALE_UP_TEMP_DURATION_SUM=0
