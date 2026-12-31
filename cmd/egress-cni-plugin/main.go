@@ -80,9 +80,16 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return types.PrintResult(ec.Result, ec.NetConf.CNIVersion)
 	}
 
-	// Invoke ipam del if err to avoid ip leak
+	ipv4 := ec.nameSnatChain(args.ContainerID)
+	// On failure, undo the SNAT setup before releasing the IP, as DEL does: once host-local has released it,
+	// the runtime's DEL can no longer find it. The IPs come from the store, not this ADD's result: an ADD
+	// host-local rejects as a duplicate must not release, uncleaned, an IP an earlier DEL of the container kept.
 	defer func() {
-		if err != nil {
+		if err == nil {
+			return
+		}
+		ips, lookupErr := ec.Ipam.AllocatedIPs(args.StdinData, args.ContainerID, args.IfName)
+		if lookupErr == nil && ec.cleanUpOrMarkDirty(ipv4, ips, args.StdinData, args.ContainerID) {
 			ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData)
 		}
 	}()
@@ -91,17 +98,20 @@ func add(args *skel.CmdArgs, ec *egressContext) (err error) {
 		ec.Log.Errorf("failed to get one ip address from host-local ipam: %v", err)
 		return err
 	}
+	// Failing here, rather than trying the next IP in place, surfaces a failing cleanup as a pod event; the
+	// rollback releases the IP, and host-local hands the runtime's retry the next one.
+	if err = ec.cleanDirty(ipv4, args.StdinData); err != nil {
+		ec.Log.Errorf("container %s: %v", args.ContainerID, err)
+		return err
+	}
 
-	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
-	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address, pod IPv6 egress for eks IPv4 cluster
+	if !ipv4 { // NodeIP is not IPv4 address, pod IPv6 egress for eks IPv4 cluster
 		if ec.NetConf.NodeIP == nil || !ec.NetConf.NodeIP.IsGlobalUnicast() {
 			return fmt.Errorf("global unicast IPv6 not found in host primary interface which is mandatory to support IPv6 egress")
 		}
-		ec.SnatChain = utils.MustFormatChainNameWithPrefix(ec.NetConf.Name, args.ContainerID, "E6-")
 		ec.NetConf.IfName = egressIPv6InterfaceName
 		err = ec.cmdAddEgressV6()
 	} else { // NodeIP is IPv4 address, pod IPv4 egress for eks IPv6 cluster
-		ec.SnatChain = utils.MustFormatChainNameWithPrefix(ec.NetConf.Name, args.ContainerID, "E4-")
 		ec.NetConf.IfName = egressIPv4InterfaceName
 		err = ec.cmdAddEgressV4()
 	}
@@ -126,24 +136,38 @@ func del(args *skel.CmdArgs, ec *egressContext) (err error) {
 		return nil
 	}
 
+	ipv4 := ec.nameSnatChain(args.ContainerID)
+
+	// Tear down the IPs host-local is about to release; unlike the pod netns, its store survives
+	// until ExecDel, so a DEL retried after the sandbox is gone still cleans up.
+	ips, err := ec.Ipam.AllocatedIPs(args.StdinData, args.ContainerID, args.IfName)
+	if err != nil {
+		// Failing the DEL would block pod deletion and skip aws-cni's DEL, and IPs it cannot see it cannot mark
+		// dirty: keep them allocated instead, for a later DEL of this container, if any.
+		ec.Log.Errorf("container %s: failed to look up its egress IPs, they stay allocated until a later DEL succeeds or the node reboots: %v",
+			args.ContainerID, err)
+		return nil
+	}
+	if !ec.cleanUpOrMarkDirty(ipv4, ips, args.StdinData, args.ContainerID) {
+		return nil
+	}
+
+	// Release only clean or dirty-marked IPs, so host-local never hands a new pod an IP with NATed flows unchecked.
 	if err = ec.Ipam.ExecDel(ec.NetConf.IPAM.Type, args.StdinData); err != nil {
 		ec.Log.Debugf("running IPAM plugin failed: %v", err)
 		return fmt.Errorf("running IPAM plugin failed: %v", err)
 	}
+	return nil
+}
 
-	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, args.ContainerID)
-	var ipv4 bool
-	if ec.NetConf.NodeIP.To4() == nil { // NodeIP is not IPv4 address
-		ipv4 = false
-		ec.SnatChain = utils.MustFormatChainNameWithPrefix(ec.NetConf.Name, args.ContainerID, "E6-")
-		// IPv6 egress
-		ec.NetConf.IfName = egressIPv6InterfaceName
-	} else {
-		ipv4 = true
-		ec.SnatChain = utils.MustFormatChainNameWithPrefix(ec.NetConf.Name, args.ContainerID, "E4-")
-		// IPv4 egress
-		ec.NetConf.IfName = egressIPv4InterfaceName
+// nameSnatChain sets the container's SNAT chain and comment, and reports whether its egress is IPv4 (the node IP's family)
+func (ec *egressContext) nameSnatChain(containerID string) (ipv4 bool) {
+	ipv4 = ec.NetConf.NodeIP.To4() != nil
+	prefix := "E6-"
+	if ipv4 {
+		prefix = "E4-"
 	}
-
-	return ec.cmdDelEgress(ipv4)
+	ec.SnatChain = utils.MustFormatChainNameWithPrefix(ec.NetConf.Name, containerID, prefix)
+	ec.SnatComment = utils.FormatComment(ec.NetConf.Name, containerID)
+	return ipv4
 }

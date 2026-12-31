@@ -19,6 +19,7 @@
 package mock_hostipamwrapper
 
 import (
+	net "net"
 	reflect "reflect"
 
 	types "github.com/containernetworking/cni/pkg/types"
@@ -47,6 +48,21 @@ func NewMockHostIpam(ctrl *gomock.Controller) *MockHostIpam {
 // EXPECT returns an object that allows the caller to indicate expected use.
 func (m *MockHostIpam) EXPECT() *MockHostIpamMockRecorder {
 	return m.recorder
+}
+
+// AllocatedIPs mocks base method.
+func (m *MockHostIpam) AllocatedIPs(arg0 []byte, arg1, arg2 string) ([]net.IP, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AllocatedIPs", arg0, arg1, arg2)
+	ret0, _ := ret[0].([]net.IP)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// AllocatedIPs indicates an expected call of AllocatedIPs.
+func (mr *MockHostIpamMockRecorder) AllocatedIPs(arg0, arg1, arg2 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AllocatedIPs", reflect.TypeOf((*MockHostIpam)(nil).AllocatedIPs), arg0, arg1, arg2)
 }
 
 // ConfigureIface mocks base method.

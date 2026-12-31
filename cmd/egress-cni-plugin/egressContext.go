@@ -94,7 +94,6 @@ func NewEgressDelContext(nsPath string) egressContext {
 	return egressContext{
 		Ipam:   hostipamwrapper.NewIpam(),
 		Link:   netlinkwrapper.NewNetLink(),
-		Ns:     nswrapper.NewNS(),
 		NsPath: nsPath,
 		IptCreator: func(protocol iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
 			return iptableswrapper.NewIPTables(protocol)
@@ -308,10 +307,11 @@ func (ec *egressContext) cmdAddEgressV4() (err error) {
 	return types.PrintResult(ec.Result, ec.NetConf.CNIVersion)
 }
 
-// cmdDelEgressV4 exec clear the setting to support IPv4 egress traffic in EKS IPv6 cluster
-func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
-	var contIPAddrs []netlink.Addr
-
+// cmdDelEgress removes the SNAT rules and the NAT flow state of the container's egress IPs
+func (ec *egressContext) cmdDelEgress(ipv4 bool, ips []net.IP) (err error) {
+	if len(ips) == 0 { // the DELs the runtime repeats after a successful one find nothing left
+		return nil
+	}
 	protocol := iptables.ProtocolIPv4
 	ipFamily := netlink.FAMILY_V4
 	if !ipv4 {
@@ -326,43 +326,76 @@ func (ec *egressContext) cmdDelEgress(ipv4 bool) (err error) {
 			return err
 		}
 	}
-	if ec.NsPath != "" {
-		_ = ec.Ns.WithNetNSPath(ec.NsPath, func(hostNS ns.NetNS) error {
-			// DelLinkByNameAddr function deletes a link and returns IPs assigned to it, but it
-			// excludes IPs that are not global unicast addresses (or) private IPs. Will not work for
-			// our scenario as we use 169.254.0.0/16 range for v4 IPs.
-
-			var _err error
-			var link netlink.Link
-			link, _err = ec.Link.LinkByName(ec.NetConf.IfName)
-			if _err != nil {
-				if !cniutils.IsLinkNotFoundError(_err) {
-					ec.Log.Errorf("failed to get container link by name %s: %v", ec.NetConf.IfName, _err)
-				}
-				return nil
-			}
-
-			//Retrieve IP addresses assigned to the link
-			contIPAddrs, _err = ec.Link.AddrList(link, ipFamily)
-			if _err != nil {
-				ec.Log.Errorf("failed to get IP addresses for link %s: %v", ec.NetConf.IfName, _err)
-			}
-
-			return _err
-		})
+	for _, ip := range ips {
+		// snat.Del tolerates rules already gone, so a DEL retried after a partial cleanup converges
+		if err = snat.Del(ec.IPTablesIface, ip, ec.SnatChain, ec.SnatComment); err != nil {
+			ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
+			return err
+		}
+		ec.Log.Infof("successfully removed iptables chain %s", ec.SnatChain)
+		if err = ec.deleteConntrackFlows(ip, ipFamily); err != nil {
+			return err
+		}
 	}
-	for _, ipAddr := range contIPAddrs {
-		// for IPv4 egress, IP address is a link-local IPv4 address
-		// for IPv6 egress, IP address is a unique-local IPv6 address
-		// NOTE: IsGlobalUnicast returns true for unique-local IPv6 address
-		if (ipv4 && ipAddr.IP.To4() != nil && ipAddr.IP.IsLinkLocalUnicast()) ||
-			(!ipv4 && ipAddr.IP.To4() == nil && ipAddr.IP.IsGlobalUnicast()) {
-			err = snat.Del(ec.IPTablesIface, ipAddr.IP, ec.SnatChain, ec.SnatComment)
-			if err != nil {
-				ec.Log.Errorf("failed to remove iptables chain %s: %v", ec.SnatChain, err)
-			} else {
-				ec.Log.Infof("successfully removed iptables chain %s", ec.SnatChain)
-			}
+	return nil
+}
+
+// deleteConntrackFlows removes the NAT flow state keyed on a pod egress IP. Without this, the kernel keeps
+// translating the deleted pod's flows and delivers them to whichever pod host-local hands the IP to next.
+func (ec *egressContext) deleteConntrackFlows(ip net.IP, ipFamily int) error {
+	// Only the original-direction source is the pod IP: the reply tuple of a SNAT'd flow carries the node IP.
+	filter := &netlink.ConntrackFilter{}
+	if err := filter.AddIP(netlink.ConntrackOrigSrcIP, ip); err != nil {
+		return err
+	}
+	deleted, err := ec.Link.ConntrackDeleteFilters(netlink.ConntrackTable, netlink.InetFamily(ipFamily), filter)
+	if err != nil {
+		ec.Log.Errorf("failed to delete conntrack entries for %s: %v", ip, err)
+		return fmt.Errorf("failed to delete conntrack entries for %s: %v", ip, err)
+	}
+	ec.Log.Infof("deleted %d conntrack entries for %s", deleted, ip)
+	return nil
+}
+
+// cleanUpOrMarkDirty removes the SNAT rules and conntrack entries of ips, marking them dirty if that fails, so
+// the next ADD given one deletes its flows first. It reports whether ips may be released; it never fails the
+// caller, as a failed DEL would block pod deletion.
+func (ec *egressContext) cleanUpOrMarkDirty(ipv4 bool, ips []net.IP, stdinData []byte, containerID string) bool {
+	err := ec.cmdDelEgress(ipv4, ips)
+	if err == nil {
+		return true
+	}
+	if markErr := hostipamwrapper.MarkDirty(stdinData, ips, containerID); markErr != nil {
+		ec.Log.Errorf("container %s: egress cleanup failed and marking %v dirty failed, they stay allocated until a later DEL succeeds or the node reboots: %v; %v",
+			containerID, ips, err, markErr)
+		return false
+	}
+	ec.Log.Errorf("container %s: egress cleanup failed, releasing %v marked dirty, so the next ADD given one deletes its flows first: %v",
+		containerID, ips, err)
+	return true
+}
+
+// cleanDirty deletes the conntrack entries of a dirty IP this ADD got before the pod uses it
+func (ec *egressContext) cleanDirty(ipv4 bool, stdinData []byte) error {
+	ipFamily := netlink.FAMILY_V6
+	if ipv4 {
+		ipFamily = netlink.FAMILY_V4
+	}
+	for _, ipc := range ec.TmpResult.IPs {
+		ip := ipc.Address.IP
+		dirty, err := hostipamwrapper.IsDirty(stdinData, ip)
+		if err != nil {
+			return fmt.Errorf("failed to check whether egress IP %s is dirty: %v", ip, err)
+		}
+		if !dirty {
+			continue
+		}
+		if err = ec.deleteConntrackFlows(ip, ipFamily); err != nil {
+			return fmt.Errorf("egress IP %s was released with conntrack entries possibly left, and deleting them failed: %v", ip, err)
+		}
+		if err = hostipamwrapper.ClearDirty(stdinData, ip); err != nil {
+			// harmless: the IP is clean now, and a stale marker only costs the next ADD given it another flush
+			ec.Log.Warnf("failed to clear the dirty marker of %s: %v", ip, err)
 		}
 	}
 	return nil

@@ -91,6 +91,26 @@ func (mr *MockNetLinkMockRecorder) AddrList(arg0, arg1 interface{}) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddrList", reflect.TypeOf((*MockNetLink)(nil).AddrList), arg0, arg1)
 }
 
+// ConntrackDeleteFilters mocks base method.
+func (m *MockNetLink) ConntrackDeleteFilters(arg0 netlink.ConntrackTableType, arg1 netlink.InetFamily, arg2 ...netlink.CustomConntrackFilter) (uint, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ConntrackDeleteFilters", varargs...)
+	ret0, _ := ret[0].(uint)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ConntrackDeleteFilters indicates an expected call of ConntrackDeleteFilters.
+func (mr *MockNetLinkMockRecorder) ConntrackDeleteFilters(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConntrackDeleteFilters", reflect.TypeOf((*MockNetLink)(nil).ConntrackDeleteFilters), varargs...)
+}
+
 // LinkAdd mocks base method.
 func (m *MockNetLink) LinkAdd(arg0 netlink.Link) error {
 	m.ctrl.T.Helper()
