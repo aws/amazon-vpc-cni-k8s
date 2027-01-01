@@ -1742,9 +1742,10 @@ func (c *IPAMContext) getENIsByNetworkCard(allENIs []awsutils.ENIMetadata) map[i
 func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Duration) {
 	// To reduce the number of EC2 API calls, skip reconciliation if IPs were recently added to the datastore.
 	timeSinceLast := time.Since(c.lastNodeIPPoolAction)
+	recentAction := timeSinceLast <= interval
 	// Make an exception if node needs a trunk ENI and one is not currently attached.
 	needsTrunkEni := c.enablePodENI && c.dataStoreAccess.GetDataStore(DefaultNetworkCardIndex).GetTrunkENI() == ""
-	if timeSinceLast <= interval && !needsTrunkEni {
+	if recentAction && !needsTrunkEni {
 		return
 	}
 	var metadataResult awsutils.DescribeAllENIsResult
@@ -1817,6 +1818,13 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 		// Mark phase
 		for _, attachedENI := range attachedENIs {
 			eniIPPool, eniPrefixPool, err := ds.GetENICIDRs(attachedENI.ENIID)
+			if err == nil && recentAction {
+				// This run only looks for new ENIs, like the trunk ENI. The IPs and prefixes of a known ENI wait for the
+				// interval, as on other nodes: one that was just assigned again can still be in the cooldown cache, and
+				// would be removed from the datastore while a pod uses it.
+				delete(currentENIs, attachedENI.ENIID)
+				continue
+			}
 			if err == nil {
 				// If the attached ENI is in the data store
 				log.Debugf("Reconcile existing ENI %s IP pool", attachedENI.ENIID)
@@ -1872,7 +1880,10 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 		log.Debug("Successfully Reconciled ENI/IP pool")
 		c.logPoolStats(ds.GetIPStats(ipV4AddrFamily), networkCard)
 	}
-	c.lastNodeIPPoolAction = time.Now()
+	// A run that skipped the known ENIs must not delay the next full one
+	if !recentAction {
+		c.lastNodeIPPoolAction = time.Now()
+	}
 
 	for eni, primaryIP := range c.primaryIP {
 		log.Debugf("Primary IP for ENI %s is %s", eni, primaryIP)
