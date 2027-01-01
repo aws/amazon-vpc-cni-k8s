@@ -35,6 +35,11 @@ const (
 	HostIfName = "vethxxxx"
 )
 
+var (
+	sourceGuardV4 = []interface{}{"-s", "169.254.172.0/22", "-m", "rpfilter", "--invert", "-m", "comment", "--comment", "AWS CNI egress source validation", "-j", "DROP"}
+	sourceGuardV6 = []interface{}{"-s", "fd00::ac:0/118", "-m", "rpfilter", "--invert", "-m", "comment", "--comment", "AWS CNI egress source validation", "-j", "DROP"}
+)
+
 // SetupAddExpectV4 has all the mock EXPECT required when a container is added
 func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actualRouteAdd, actualRouteDel *[]string) error {
 	nsParent, err := _ns.GetCurrentNS()
@@ -108,6 +113,8 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 	ec.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ConfigureIface(egressIPv4InterfaceName, gomock.Any()).Return(nil)
 	ec.Procsys.(*mock_procsys.MockProcSys).EXPECT().Get("net/ipv4/ip_forward").Return("0", nil)
 	ec.Procsys.(*mock_procsys.MockProcSys).EXPECT().Set("net/ipv4/ip_forward", "1").Return(nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", sourceGuardV4...).Return(false, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV4...).Return(nil)
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().HasRandomFully().Return(true)
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ListChains("nat").Return([]string{"POSTROUTING"}, nil)
 
@@ -124,6 +131,8 @@ func SetupAddExpectV4(ec egressContext, chain string, actualIptablesRules, actua
 
 // SetupDelExpectV4 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err
@@ -133,7 +142,7 @@ func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 
 	ec.Ns.(*mock_ns.MockNS).EXPECT().WithNetNSPath(ec.NsPath, gomock.Any()).Do(func(_nsPath string, f func(_ns.NetNS) error) {
 		f(nsParent)
-	}).Return(nil)
+	}).Return(nil).AnyTimes()
 
 	ec.Link.(*mock_netlink.MockNetLink).EXPECT().LinkByName(egressIPv4InterfaceName).Return(
 		&netlink.Veth{
@@ -141,7 +150,7 @@ func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 				Name:  egressIPv4InterfaceName,
 				Index: 2,
 			},
-		}, nil)
+		}, nil).AnyTimes()
 
 	ec.Link.(*mock_netlink.MockNetLink).EXPECT().AddrList(gomock.Any(), netlink.FAMILY_V4).Return(
 		[]netlink.Addr{
@@ -152,7 +161,7 @@ func SetupDelExpectV4(ec egressContext, actualIptablesDel *[]string) error {
 				},
 				LinkIndex: 2,
 			},
-		}, nil)
+		}, nil).AnyTimes()
 
 	ec.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Delete("nat", "POSTROUTING", gomock.Any()).Do(
 		func(arg1 interface{}, arg2 interface{}, arg3 ...interface{}) {
@@ -191,8 +200,8 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 			IPs: []*current.IPConfig{
 				{
 					Address: net.IPNet{
-						IP:   net.ParseIP("fd00::10"),
-						Mask: net.CIDRMask(8, 128),
+						IP:   net.ParseIP("fd00::ac:10"),
+						Mask: net.CIDRMask(118, 128),
 					},
 				},
 			},
@@ -264,6 +273,8 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 
 	c.Ipam.(*mock_ipam.MockHostIpam).EXPECT().ConfigureIface(egressIPv6InterfaceName, gomock.Any()).Return(nil)
 	c.Procsys.(*mock_procsys.MockProcSys).EXPECT().Set("net/ipv6/conf/eth0/disable_ipv6", "1").Return(nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Exists("raw", "PREROUTING", sourceGuardV6...).Return(false, nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().Insert("raw", "PREROUTING", 1, sourceGuardV6...).Return(nil)
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().HasRandomFully().Return(true)
 	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().ListChains("nat").Return([]string{"POSTROUTING", c.SnatChain}, nil)
 
@@ -280,6 +291,8 @@ func SetupAddExpectV6(c egressContext, chain string, actualIptablesRules, actual
 
 // SetupDelExpectV6 has all the mock EXPECT required when a container is deleted
 func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string) error {
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("nat", "POSTROUTING").Return(nil, nil)
+	c.IPTablesIface.(*mock_iptables.MockIPTablesIface).EXPECT().List("raw", "PREROUTING").Return(nil, nil)
 	nsParent, err := _ns.GetCurrentNS()
 	if err != nil {
 		return err
@@ -289,7 +302,7 @@ func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string
 
 	c.Ns.(*mock_ns.MockNS).EXPECT().WithNetNSPath(c.NsPath, gomock.Any()).Do(func(_nsPath string, f func(_ns.NetNS) error) {
 		f(nsParent)
-	}).Return(nil)
+	}).Return(nil).AnyTimes()
 
 	c.Link.(*mock_netlink.MockNetLink).EXPECT().LinkByName(egressIPv6InterfaceName).Return(
 		&netlink.Veth{
@@ -297,7 +310,7 @@ func SetupDelExpectV6(c egressContext, chain string, actualIptablesDel *[]string
 				Name:  egressIPv6InterfaceName,
 				Index: 2,
 			},
-		}, nil)
+		}, nil).AnyTimes()
 
 	c.Link.(*mock_netlink.MockNetLink).EXPECT().AddrList(gomock.Any(), netlink.FAMILY_V6).Return(
 		[]netlink.Addr{

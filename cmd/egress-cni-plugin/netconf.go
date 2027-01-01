@@ -51,6 +51,10 @@ type NetConf struct {
 
 	PluginLogFile  string `json:"pluginLogFile"`
 	PluginLogLevel string `json:"pluginLogLevel"`
+
+	// IPAMDataDir is the host-local IPAM data directory, used to distinguish
+	// allocated addresses from stale firewall state.
+	IPAMDataDir string `json:"-"`
 }
 
 // LoadConf load stdin and parse to NetConf type, a new log instance is created based on conf settings
@@ -66,6 +70,16 @@ func LoadConf(bytes []byte) (*NetConf, logger.Logger, error) {
 			return nil, nil, fmt.Errorf("could not parse prevResult: %v", err)
 		}
 	}
+
+	var ipamConf struct {
+		IPAM struct {
+			DataDir string `json:"dataDir"`
+		} `json:"ipam"`
+	}
+	if err := json.Unmarshal(bytes, &ipamConf); err != nil {
+		return nil, nil, err
+	}
+	conf.IPAMDataDir = ipamConf.IPAM.DataDir
 
 	logConfig := logger.Configuration{
 		LogLevel:    conf.PluginLogLevel,
