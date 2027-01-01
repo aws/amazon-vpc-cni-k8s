@@ -37,6 +37,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -45,6 +46,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/containernetworking/cni/libcni"
 	"github.com/containernetworking/cni/pkg/types"
 
 	"github.com/aws/amazon-vpc-cni-k8s/pkg/utils/cniutils"
@@ -118,6 +120,23 @@ type NetConfList struct {
 	Name         string     `json:"name,omitempty"`
 	DisableCheck bool       `json:"disableCheck,omitempty"`
 	Plugins      []*NetConf `json:"plugins,omitempty"`
+}
+
+// conflistKey is a top-level key of a conflist. It matches the fields of NetConfList in any case, as encoding/json
+// does for a struct, and keeps every other key as it is written.
+type conflistKey string
+
+// UnmarshalText implements encoding.TextUnmarshaler
+func (k *conflistKey) UnmarshalText(text []byte) error {
+	name := string(text)
+	for _, field := range []string{"cniVersion", "name", "disableCheck", "plugins"} {
+		if strings.EqualFold(name, field) {
+			name = field
+			break
+		}
+	}
+	*k = conflistKey(name)
+	return nil
 }
 
 // NetConf stores the common network config for the CNI plugin
@@ -301,11 +320,28 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 	enBandwidthPlugin := utils.GetBoolAsStringEnvVar(envEnBandwidthPlugin, defaultEnBandwidthPlugin)
 	disablePodV6 := utils.GetBoolAsStringEnvVar(envDisablePodV6, defaultDisablePodV6)
 	if enBandwidthPlugin || disablePodV6 {
-		// Unmarshall current conflist into data
-		data := NetConfList{}
-		err = json.Unmarshal(byteValue, &data)
+		// The decoder stops after the first JSON value, so check the whole conflist first
+		err = isValidJSON(netconf)
 		if err != nil {
 			return err
+		}
+
+		// Decode current conflist into a map, to keep the plugin settings that NetConf does not define.
+		// UseNumber keeps each number as it is written in the conflist.
+		var data map[conflistKey]interface{}
+		decoder := json.NewDecoder(strings.NewReader(netconf))
+		decoder.UseNumber()
+		err = decoder.Decode(&data)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			return fmt.Errorf("%s is not a JSON object", jsonFile)
+		}
+		// The list can be absent, because libcni also loads plugins from the directory <config-dir>/<network-name>
+		plugins, ok := data["plugins"].([]interface{})
+		if !ok && data["plugins"] != nil {
+			return fmt.Errorf("plugins in %s is not a list", jsonFile)
 		}
 
 		// Chain the bandwidth plugin when enabled
@@ -314,7 +350,7 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 				Type:         "bandwidth",
 				Capabilities: map[string]bool{"bandwidth": true},
 			}
-			data.Plugins = append(data.Plugins, &bwPlugin)
+			plugins = append(plugins, &bwPlugin)
 		}
 
 		// Chain the tuning plugin (configured to disable IPv6 in pod network namespace) when requested
@@ -327,13 +363,21 @@ func generateJSON(jsonFile string, outFile string, getPrimaryIP func(ipv4 bool) 
 					"net.ipv6.conf.lo.disable_ipv6":      "1",
 				},
 			}
-			data.Plugins = append(data.Plugins, &tuningPlugin)
+			plugins = append(plugins, &tuningPlugin)
 		}
 
 		// Marshall data back into byteValue
+		data["plugins"] = plugins
 		byteValue, err = json.MarshalIndent(data, "", "  ")
 		if err != nil {
 			return err
+		}
+
+		// Check that libcni can load the conflist before it is written. The parsed result is not used,
+		// so every setting and number stays as it is in the map.
+		_, err = libcni.NetworkConfFromBytes(byteValue)
+		if err != nil {
+			return fmt.Errorf("%s is not a valid conflist: %w", jsonFile, err)
 		}
 	}
 
