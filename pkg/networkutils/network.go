@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -601,20 +602,23 @@ func (n *linuxNetwork) buildIptablesSNATRules(vpcCIDRs []string, primaryAddr *ne
 		}
 	}
 
-	snatStaleRules, err := computeStaleIptablesRules(ipt, "nat", "AWS-SNAT-CHAIN", iptableRules, chains)
-	if err != nil {
-		return []iptablesRule{}, err
-	}
-
-	iptableRules = append(iptableRules, snatStaleRules...)
-
-	iptableRules = append(iptableRules, iptablesRule{
+	lastSNATRule := iptablesRule{
 		name:        "last SNAT rule for non-VPC outbound traffic",
 		shouldExist: !n.useExternalSNAT,
 		table:       "nat",
 		chain:       chain,
 		rule:        snatRule,
-	})
+	}
+
+	// The SNAT rule must count as wanted here. If it is treated as stale, it is deleted and added back on every
+	// call, and connections that pods open in between leave the node without SNAT.
+	snatStaleRules, err := computeStaleIptablesRules(ipt, "nat", "AWS-SNAT-CHAIN", append(slices.Clone(iptableRules), lastSNATRule), chains)
+	if err != nil {
+		return []iptablesRule{}, err
+	}
+
+	iptableRules = append(iptableRules, snatStaleRules...)
+	iptableRules = append(iptableRules, lastSNATRule)
 
 	iptableRules = append(iptableRules, iptablesRule{
 		name:        "connmark for primary ENI",

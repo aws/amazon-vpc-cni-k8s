@@ -1028,6 +1028,105 @@ func TestUpdateHostSNATRules(t *testing.T) {
 		}, mockIptables.(*mock_iptables.MockIptables).DataplaneState)
 }
 
+// deleteRecorder records the rules that are deleted from a MockIptables.
+type deleteRecorder struct {
+	*mock_iptables.MockIptables
+	deleted [][]string
+}
+
+func (r *deleteRecorder) Delete(table, chain string, rulespec ...string) error {
+	r.deleted = append(r.deleted, rulespec)
+	return r.MockIptables.Delete(table, chain, rulespec...)
+}
+
+// TestUpdateHostSNATRulesKeepsSNATRule verifies that a repeated update leaves the SNAT rule in place, as deleting it,
+// even briefly, breaks the connections that pods open before it is back.
+func TestUpdateHostSNATRulesKeepsSNATRule(t *testing.T) {
+	snatRule := func(suffix ...string) []string {
+		return append([]string{"!", "-o", "vlan+", "-m", "comment", "--comment", "AWS, SNAT", "-m", "addrtype", "!", "--dst-type", "LOCAL",
+			"-j", "SNAT", "--to-source", "10.10.10.20"}, suffix...)
+	}
+	returnRule := func(cidr string) []string {
+		return []string{"-d", cidr, "-m", "comment", "--comment", "AWS SNAT CHAIN", "-j", "RETURN"}
+	}
+	newChain := []string{"-N", "AWS-SNAT-CHAIN-0"}
+
+	tests := []struct {
+		name        string
+		vpcCIDRs    []string
+		change      func(ln *linuxNetwork)
+		wantDeleted [][]string
+		wantChain   [][]string
+	}{
+		{
+			name:      "nothing changed",
+			vpcCIDRs:  []string{"10.10.0.0/16"},
+			wantChain: [][]string{newChain, returnRule("10.10.0.0/16"), snatRule()},
+		},
+		{
+			name:      "VPC CIDR added",
+			vpcCIDRs:  []string{"10.10.0.0/16", "10.11.0.0/16"},
+			wantChain: [][]string{newChain, returnRule("10.11.0.0/16"), returnRule("10.10.0.0/16"), snatRule()},
+		},
+		{
+			name:        "VPC CIDR replaced",
+			vpcCIDRs:    []string{"10.11.0.0/16"},
+			wantDeleted: [][]string{returnRule("10.10.0.0/16")},
+			wantChain:   [][]string{newChain, returnRule("10.11.0.0/16"), snatRule()},
+		},
+		{
+			name:        "SNAT type changed",
+			vpcCIDRs:    []string{"10.10.0.0/16"},
+			change:      func(ln *linuxNetwork) { ln.typeOfSNAT = randomHashSNAT },
+			wantDeleted: [][]string{snatRule()},
+			wantChain:   [][]string{newChain, returnRule("10.10.0.0/16"), snatRule("--random")},
+		},
+		{
+			name:     "external SNAT enabled",
+			vpcCIDRs: []string{"10.10.0.0/16"},
+			change:   func(ln *linuxNetwork) { ln.useExternalSNAT = true },
+			wantDeleted: [][]string{
+				{"-m", "comment", "--comment", "AWS SNAT CHAIN", "-j", "AWS-SNAT-CHAIN-0"},
+				returnRule("10.10.0.0/16"),
+				snatRule(),
+			},
+			wantChain: [][]string{newChain},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mockNetLink, _, _, mockIptables := setup(t)
+			defer ctrl.Finish()
+
+			ipt := &deleteRecorder{MockIptables: mockIptables.(*mock_iptables.MockIptables)}
+			mockConnmark := mock_networkutils.NewMockConnmark(ctrl)
+			mockConnmark.EXPECT().Setup(gomock.Any()).Return(nil).AnyTimes()
+			mockConnmark.EXPECT().Cleanup().Return(nil).AnyTimes()
+			ln := &linuxNetwork{
+				nodePortSupportEnabled: true,
+				mainENIMark:            defaultConnmark,
+				vethPrefix:             eniPrefix,
+				netLink:                mockNetLink,
+				connmark:               mockConnmark,
+				newIptables: func(iptables.Protocol) (iptableswrapper.IPTablesIface, error) {
+					return ipt, nil
+				},
+			}
+			mockPrimaryInterfaceLookup(ctrl, mockNetLink, 2)
+
+			assert.NoError(t, ln.UpdateHostSNATRules([]string{"10.10.0.0/16"}, loopback, &testEniIPNet, false))
+			assert.Empty(t, ipt.deleted)
+
+			if tt.change != nil {
+				tt.change(ln)
+			}
+			assert.NoError(t, ln.UpdateHostSNATRules(tt.vpcCIDRs, loopback, &testEniIPNet, false))
+			assert.Equal(t, tt.wantDeleted, ipt.deleted)
+			assert.Equal(t, tt.wantChain, ipt.DataplaneState["nat"]["AWS-SNAT-CHAIN-0"])
+		})
+	}
+}
+
 func TestCleanUpStaleAWSChains(t *testing.T) {
 	ctrl, mockNetLink, _, mockNS, mockIptables := setup(t)
 	defer ctrl.Finish()
