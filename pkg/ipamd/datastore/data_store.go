@@ -335,6 +335,7 @@ const CheckpointFormatVersion = "vpc-cni-ipam/1"
 type CheckpointData struct {
 	Version     string            `json:"version"`
 	Allocations []CheckpointEntry `json:"allocations"`
+	Cooldowns   []CheckpointEntry `json:"cooldowns,omitempty"`
 }
 
 // CheckpointEntry is a "row" in the conceptual IPAM datastore, as stored
@@ -344,6 +345,7 @@ type CheckpointEntry struct {
 	IPv4                string       `json:"ipv4,omitempty"`
 	IPv6                string       `json:"ipv6,omitempty"`
 	AllocationTimestamp int64        `json:"allocationTimestamp"`
+	UnassignedTimestamp int64        `json:"unassignedTimestamp,omitempty"`
 	Metadata            IPAMMetadata `json:"metadata"`
 }
 
@@ -417,6 +419,8 @@ func (ds *DataStore) ReadBackingStore(isv6Enabled bool) error {
 		}
 	}
 
+	ds.restoreCooldownsUnsafe(data.Cooldowns, isv6Enabled)
+
 	// Some entries may have been purged during recovery, so write to backing store
 	if err := ds.writeBackingStoreUnsafe(); err != nil {
 		ds.log.Warnf("Unable to update backing store after restoration: %v", err)
@@ -426,8 +430,54 @@ func (ds *DataStore) ReadBackingStore(isv6Enabled bool) error {
 	return nil
 }
 
+// restoreCooldownsUnsafe puts each checkpointed address back into the cooldown period it was in
+// when the checkpoint was written, so that a restart does not make it immediately assignable. A
+// timestamp ahead of the current clock is clamped to now, because the serialised timestamp carries
+// no monotonic reading and a backward clock adjustment would otherwise hold the address well past
+// its cooldown.
+func (ds *DataStore) restoreCooldownsUnsafe(cooldowns []CheckpointEntry, isv6Enabled bool) {
+	for _, cooldown := range cooldowns {
+		strAddr := cooldown.IPv4
+		if isv6Enabled {
+			strAddr = cooldown.IPv6
+		}
+		ipAddr := net.ParseIP(strAddr)
+		if ipAddr == nil {
+			continue
+		}
+		unassignedTime := time.Unix(0, cooldown.UnassignedTimestamp)
+		if now := time.Now(); unassignedTime.After(now) {
+			unassignedTime = now
+		}
+		if time.Since(unassignedTime) > ds.ipCooldownPeriod {
+			continue
+		}
+		for _, eni := range ds.eniPool {
+			eniCidrs := eni.AvailableIPv4Cidrs
+			if isv6Enabled {
+				eniCidrs = eni.IPv6Cidrs
+			}
+			for _, cidr := range eniCidrs {
+				if !cidr.Cidr.Contains(ipAddr) {
+					continue
+				}
+				addr, ok := cidr.IPAddresses[ipAddr.String()]
+				if !ok {
+					addr = &AddressInfo{Address: ipAddr.String()}
+					cidr.IPAddresses[ipAddr.String()] = addr
+				}
+				if !addr.Assigned() {
+					addr.UnassignedTime = unassignedTime
+					ds.log.Debugf("Restored cooldown for IP %s, unassigned at %v", addr.Address, unassignedTime.Format(time.RFC3339))
+				}
+			}
+		}
+	}
+}
+
 func (ds *DataStore) writeBackingStoreUnsafe() error {
 	allocations := make([]CheckpointEntry, 0, ds.assigned)
+	var cooldowns []CheckpointEntry
 
 	for _, eni := range ds.eniPool {
 		// Loop through ENI's v4 prefixes
@@ -441,6 +491,11 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 						Metadata:            addr.IPAMMetadata,
 					}
 					allocations = append(allocations, entry)
+				} else if addr.inCoolingPeriod(ds.ipCooldownPeriod) {
+					cooldowns = append(cooldowns, CheckpointEntry{
+						IPv4:                addr.Address,
+						UnassignedTimestamp: addr.UnassignedTime.UnixNano(),
+					})
 				}
 			}
 		}
@@ -455,6 +510,11 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 						Metadata:            addr.IPAMMetadata,
 					}
 					allocations = append(allocations, entry)
+				} else if addr.inCoolingPeriod(ds.ipCooldownPeriod) {
+					cooldowns = append(cooldowns, CheckpointEntry{
+						IPv6:                addr.Address,
+						UnassignedTimestamp: addr.UnassignedTime.UnixNano(),
+					})
 				}
 			}
 		}
@@ -463,6 +523,7 @@ func (ds *DataStore) writeBackingStoreUnsafe() error {
 	data := CheckpointData{
 		Version:     CheckpointFormatVersion,
 		Allocations: allocations,
+		Cooldowns:   cooldowns,
 	}
 
 	return ds.backingStore.Checkpoint(&data)
@@ -972,6 +1033,7 @@ func (ds *DataStore) assignPodIPAddressUnsafe(addr *AddressInfo, ipamKey IPAMKey
 	addr.IPAMKey = ipamKey // This marks the addr as assigned
 	addr.IPAMMetadata = ipamMetadata
 	addr.AssignedTime = assignedTime
+	addr.UnassignedTime = time.Time{}
 
 	ds.assigned++
 	// Prometheus gauge
@@ -988,6 +1050,7 @@ func (ds *DataStore) unassignPodIPAddressUnsafe(addr *AddressInfo) {
 		addr.Address, addr.IPAMKey)
 	addr.IPAMKey = IPAMKey{} // unassign the addr
 	addr.IPAMMetadata = IPAMMetadata{}
+	addr.UnassignedTime = time.Now()
 	ds.assigned--
 	// Prometheus gauge
 	prometheusmetrics.AssignedIPs.Set(float64(ds.assigned))
@@ -1010,8 +1073,15 @@ func (stats *DataStoreStats) String() string {
 		stats.TotalIPs, stats.TotalPrefixes, stats.AssignedIPs, stats.CooldownIPs)
 }
 
+// AvailableAddresses returns the number of addresses that are not assigned to a pod
 func (stats *DataStoreStats) AvailableAddresses() int {
 	return stats.TotalIPs - stats.AssignedIPs
+}
+
+// AssignableAddresses returns the number of addresses that can be assigned to a pod, excluding
+// IPs in cooldown, which are not assignable until their cooldown period expires
+func (stats *DataStoreStats) AssignableAddresses() int {
+	return stats.TotalIPs - stats.AssignedIPs - stats.CooldownIPs
 }
 
 // GetIPStats returns DataStoreStats for addressFamily
@@ -1045,6 +1115,16 @@ func (ds *DataStore) GetIPStats(addressFamily string) *DataStoreStats {
 		}
 	}
 	return stats
+}
+
+// isFreeCidr returns true if the CIDR has no IPs assigned to a pod and no IPs in cooldown, since
+// IPs in cooldown cannot be assigned to pods until their cooldown expires.
+func (ds *DataStore) isFreeCidr(cidr *CidrInfo) bool {
+	cidrStats := cidr.GetIPStatsFromCidr(ds.ipCooldownPeriod)
+	if cidrStats.CooldownIPs > 0 {
+		return false
+	}
+	return cidrStats.AssignedIPs == 0
 }
 
 // GetTrunkENI returns the trunk ENI ID or an empty string
@@ -1083,7 +1163,10 @@ func (ds *DataStore) isRequiredForWarmIPTarget(warmIPTarget int, eni *ENI) bool 
 			}
 			for _, otherPrefixes := range other.AvailableIPv4Cidrs {
 				if (ds.isPDEnabled && otherPrefixes.IsPrefix) || (!ds.isPDEnabled && !otherPrefixes.IsPrefix) {
-					otherWarmIPs += otherPrefixes.Size() - otherPrefixes.AssignedIPAddressesInCidr()
+					cidrStats := otherPrefixes.GetIPStatsFromCidr(ds.ipCooldownPeriod)
+					otherWarmIPs += otherPrefixes.Size() - cidrStats.AssignedIPs
+					// IPs in cooldown are not warm, since they cannot be assigned to pods until their cooldown expires
+					otherWarmIPs -= cidrStats.CooldownIPs
 				}
 			}
 		}
@@ -1132,7 +1215,7 @@ func (ds *DataStore) isRequiredForWarmPrefixTarget(warmPrefixTarget int, eni *EN
 				continue
 			}
 			for _, otherPrefixes := range other.AvailableIPv4Cidrs {
-				if otherPrefixes.AssignedIPAddressesInCidr() == 0 {
+				if ds.isFreeCidr(otherPrefixes) {
 					freePrefixes++
 				}
 			}
@@ -1367,7 +1450,6 @@ func (ds *DataStore) UnassignPodIPAddress(ipamKey IPAMKey) (e *ENI, ip string, d
 		ds.assignPodIPAddressUnsafe(addr, ipamKey, originalIPAMMetadata, originalAssignedTime)
 		return nil, "", 0, -1, 0, err
 	}
-	addr.UnassignedTime = time.Now()
 
 	// Debug log for IP entering cooldown
 	cooldownExpiry := addr.UnassignedTime.Add(ds.ipCooldownPeriod)
@@ -1569,6 +1651,23 @@ func (ds *DataStore) GetFreePrefixes() int {
 	return freePrefixes
 }
 
+// GetFreeablePrefixes returns the number of prefixes that have no address assigned to a pod and
+// none in its cooldown period.
+func (ds *DataStore) GetFreeablePrefixes() int {
+	ds.lock.Lock()
+	defer ds.lock.Unlock()
+
+	freeablePrefixes := 0
+	for _, other := range ds.eniPool {
+		for _, otherPrefixes := range other.AvailableIPv4Cidrs {
+			if otherPrefixes.IsPrefix && ds.isFreeCidr(otherPrefixes) {
+				freeablePrefixes++
+			}
+		}
+	}
+	return freeablePrefixes
+}
+
 // getFreeIPv4AddrfromCidr returs a free IP/32 address from CIDR
 func (ds *DataStore) getFreeIPv4AddrfromCidr(availableCidr *CidrInfo) (string, error) {
 	if availableCidr == nil {
@@ -1680,7 +1779,7 @@ func (ds *DataStore) FindFreeableCidrs(eniID string) []CidrInfo {
 
 	var freeable []CidrInfo
 	for _, assignedaddr := range eni.AvailableIPv4Cidrs {
-		if assignedaddr.AssignedIPAddressesInCidr() == 0 {
+		if ds.isFreeCidr(assignedaddr) {
 			tempFreeable := CidrInfo{
 				Cidr:          assignedaddr.Cidr,
 				IPAddresses:   nil,
