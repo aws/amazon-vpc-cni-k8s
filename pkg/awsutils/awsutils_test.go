@@ -506,6 +506,43 @@ func TestGetENIAttachmentID(t *testing.T) {
 	}
 }
 
+func TestIsENIAttached(t *testing.T) {
+	attachedTo := func(instance string, status ec2types.AttachmentStatus) *ec2.DescribeNetworkInterfacesOutput {
+		return &ec2.DescribeNetworkInterfacesOutput{NetworkInterfaces: []ec2types.NetworkInterface{{
+			Attachment: &ec2types.NetworkInterfaceAttachment{InstanceId: aws.String(instance), Status: status},
+		}}}
+	}
+	tests := []struct {
+		name    string
+		output  *ec2.DescribeNetworkInterfacesOutput
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{name: "attached", output: attachedTo(instanceID, ec2types.AttachmentStatusAttached), want: true},
+		{name: "attaching", output: attachedTo(instanceID, ec2types.AttachmentStatusAttaching), want: true},
+		{name: "detaching", output: attachedTo(instanceID, ec2types.AttachmentStatusDetaching)},
+		{name: "detached", output: attachedTo(instanceID, ec2types.AttachmentStatusDetached)},
+		{name: "attached to another instance", output: attachedTo("i-other", ec2types.AttachmentStatusAttached)},
+		{name: "no attachment", output: &ec2.DescribeNetworkInterfacesOutput{NetworkInterfaces: []ec2types.NetworkInterface{{}}}},
+		{name: "ENI not found", err: &smithy.GenericAPIError{Code: "InvalidNetworkInterfaceID.NotFound"}},
+		{name: "empty response", output: &ec2.DescribeNetworkInterfacesOutput{}, wantErr: true},
+		{name: "EC2 error", err: &smithy.GenericAPIError{Code: "RequestLimitExceeded"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mockEC2 := setup(t)
+			defer ctrl.Finish()
+			mockEC2.EXPECT().DescribeNetworkInterfaces(gomock.Any(), gomock.Any(), gomock.Any()).Return(tt.output, tt.err)
+
+			cache := &EC2InstanceMetadataCache{ec2SVC: mockEC2, instanceID: instanceID}
+			got, err := cache.IsENIAttached(context.Background(), "eni-test")
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantErr, err != nil)
+		})
+	}
+}
+
 func TestDescribeAllENIs(t *testing.T) {
 	ctrl, mockEC2 := setup(t)
 	defer ctrl.Finish()

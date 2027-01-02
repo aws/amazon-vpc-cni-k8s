@@ -1766,6 +1766,10 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 		return
 	}
 
+	listedInIMDS := make(map[string]bool, len(allENIs))
+	for _, eni := range allENIs {
+		listedInIMDS[eni.ENIID] = true
+	}
 	allManagedAndAttachedENIs := c.filterUnmanagedENIs(allENIs)
 	attachedENIsByNetworkCard := c.getENIsByNetworkCard(allManagedAndAttachedENIs)
 
@@ -1855,10 +1859,14 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 
 		// Sweep phase: since the marked ENI have been removed, the remaining ones needs to be sweeped
 		for eni := range currentENIs {
-			log.Infof("Reconcile and delete detached ENI %s", eni)
-			// Force the delete, since aws local metadata has told us that this ENI is no longer
-			// attached, so any IPs assigned from this ENI will no longer work.
-			err = ds.RemoveENIFromDataStore(eni, true /* force */)
+			err = ds.RemoveENIFromDataStore(eni, false /* force */)
+			if err != nil && err.Error() == datastore.ENIInUseError {
+				if !listedInIMDS[eni] && c.isENIStillAttached(ctx, eni) {
+					log.Warnf("Keeping ENI %s that has pods: missing from instance metadata, but EC2 reports it attached", eni)
+					continue
+				}
+				err = ds.RemoveENIFromDataStore(eni, true /* force */)
+			}
 			if err != nil {
 				log.Errorf("IP pool reconcile: Failed to delete ENI during reconcile: %v", err)
 				ipamdErrInc("eniReconcileDel")
@@ -1866,8 +1874,10 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 			}
 
 			delete(c.primaryIP, eni)
+			log.Infof("Reconciled and deleted ENI %s", eni)
 			prometheusmetrics.ReconcileCnt.With(prometheus.Labels{"fn": "eniReconcileDel"}).Inc()
 		}
+		ds.PruneOrphanedAddresses()
 
 		log.Debug("Successfully Reconciled ENI/IP pool")
 		c.logPoolStats(ds.GetIPStats(ipV4AddrFamily), networkCard)
@@ -1877,6 +1887,20 @@ func (c *IPAMContext) nodeIPPoolReconcile(ctx context.Context, interval time.Dur
 	for eni, primaryIP := range c.primaryIP {
 		log.Debugf("Primary IP for ENI %s is %s", eni, primaryIP)
 	}
+}
+
+// isENIStillAttached asks EC2 about an ENI that instance metadata no longer lists, since metadata can briefly omit
+// an attached ENI, e.g. after a reboot. Without an answer from EC2, metadata is trusted.
+func (c *IPAMContext) isENIStillAttached(ctx context.Context, eni string) bool {
+	if enableImdsOnlyMode() {
+		return false
+	}
+	attached, err := c.awsClient.IsENIAttached(ctx, eni)
+	if err != nil {
+		log.Warnf("Failed to check with EC2 whether ENI %s is attached: %v", eni, err)
+		return false
+	}
+	return attached
 }
 
 func (c *IPAMContext) eniIPPoolReconcile(ctx context.Context, ipPool []string, attachedENI awsutils.ENIMetadata, eni string, networkCard int) {
